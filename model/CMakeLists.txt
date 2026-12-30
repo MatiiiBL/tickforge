@@ -58,12 +58,15 @@ endforeach()
 # End-to-end: scripts/gen_synthetic.py -> tickforge_model, checked against the generator's manifest.
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
+  if(NOT ZLIB_FOUND)
+    set(TICKFORGE_E2E_ARGS --no-gzip)
+  endif()
   foreach(mode m1 m2 hostile)
     add_test(NAME e2e_${mode}
       COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e_synthetic.py
         --model $<TARGET_FILE:tickforge_model>
         --generator ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/gen_synthetic.py
         --work-dir ${CMAKE_CURRENT_BINARY_DIR}/e2e_${mode}
-        --mode ${mode})
+        --mode ${mode} ${TICKFORGE_E2E_ARGS})
   endforeach()
 endif()

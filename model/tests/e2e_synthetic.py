@@ -68,6 +68,7 @@ def main():
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--mode", required=True)
     parser.add_argument("--seed", default="1")
+    parser.add_argument("--no-gzip", action="store_true", help="the model was built without zlib")
     args = parser.parse_args()
 
     runs = [args.work_dir / "a", args.work_dir / "b"]
@@ -111,8 +112,12 @@ def main():
 
         compressed = Path(f"{base}.itch.gz")
         compressed.write_bytes(gzip.compress(itch.read_bytes()))
-        trace, _ = run_model(args.model, compressed, options, f"{base}.gz")
-        check(trace == traces["itch --unbounded"], "gzip input differs")
+        if args.no_gzip:
+            result = subprocess.run([str(args.model), str(compressed)], capture_output=True, text=True)
+            check(result.returncode == 1 and "gzip -dc" in result.stderr, "gzip input must be refused without zlib")
+        else:
+            trace, _ = run_model(args.model, compressed, options, f"{base}.gz")
+            check(trace == traces["itch --unbounded"], "gzip input differs")
         with open(itch, "rb") as stdin:
             trace, _ = run_model(args.model, "-", options, f"{base}.stdin", stdin)
         check(trace == traces["itch --unbounded"], "stdin input differs")
