@@ -83,6 +83,7 @@ module tf_strategy #(
     logic [NUM_SYMBOLS-1:0]       last_sig_valid_q;
     logic [NUM_SYMBOLS-1:0]       last_sig_side_q;
     logic [NUM_SYMBOLS-1:0][31:0] cd_left_q;
+    logic [NUM_SYMBOLS-1:0]       cd_active_q; // registered (cd_left_q != 0) keeps 32b OR off S3 path
 
     logic s3_ready, s2_ready, s1_ready, bk_take, s1_eval_en;
     assign s3_ready   = !s3_valid_q || ord_ready;
@@ -189,7 +190,7 @@ module tf_strategy #(
 
     assign s3_step    = s2_valid_q && s3_ready;
     assign is_edge    = !last_sig_valid_q[s2_sym_q] || (last_sig_side_q[s2_sym_q] != sig_side);
-    assign cd_blocked = (cfg_cooldown_cycles != 32'd0) && (cd_left_q[s2_sym_q] != 32'd0);
+    assign cd_blocked = (cfg_cooldown_cycles != 32'd0) && cd_active_q[s2_sym_q];
     assign do_fire    = s3_step && sig_valid && (!cfg_edge_only || is_edge) && !cd_blocked;
 
     always_ff @(posedge clk) begin
@@ -199,13 +200,17 @@ module tf_strategy #(
             last_sig_valid_q  <= '0;
             last_sig_side_q   <= '0;
             cd_left_q         <= '0;
+            cd_active_q       <= '0;
             stat_eval_cnt          <= 32'd0;
             stat_buy_sig_cnt       <= 32'd0;
             stat_sell_sig_cnt      <= 32'd0;
             stat_cooldown_skip_cnt <= 32'd0;
         end else begin
             for (int i = 0; i < NUM_SYMBOLS; i++) begin
-                if (cd_left_q[i] != 32'd0) cd_left_q[i] <= cd_left_q[i] - 32'd1;
+                if (cd_left_q[i] != 32'd0) begin
+                    cd_left_q[i]   <= cd_left_q[i] - 32'd1;
+                    cd_active_q[i] <= (cd_left_q[i] > 32'd1);
+                end
             end
 
             if (s3_ready) begin
@@ -226,7 +231,8 @@ module tf_strategy #(
                 if (sig_valid) last_sig_side_q[s2_sym_q] <= sig_side;
 
                 if (do_fire && (cfg_cooldown_cycles > 32'd1)) begin
-                    cd_left_q[s2_sym_q] <= cfg_cooldown_cycles - 32'd1;
+                    cd_left_q[s2_sym_q]   <= cfg_cooldown_cycles - 32'd1;
+                    cd_active_q[s2_sym_q] <= 1'b1;
                 end
             end
 

@@ -58,9 +58,6 @@ module tf_risk_check #(
     localparam int RATE_W = $clog2(RATE_SLOTS + 1);
     localparam int RPTR_W = (RATE_SLOTS > 1) ? $clog2(RATE_SLOTS) : 1;
 
-    localparam logic signed [34:0] MAX_I32 =  35'sd2147483647;
-    localparam logic signed [34:0] MIN_I32 = -35'sd2147483648;
-
     function automatic logic [31:0] sat_inc(input logic [31:0] cnt, input logic en);
         sat_inc = (en && (cnt != 32'hFFFF_FFFF)) ? cnt + 32'd1 : cnt;
     endfunction
@@ -72,6 +69,9 @@ module tf_risk_check #(
     tf_types_pkg::tf_order_req_t s1_req_q;
     logic                        s1_rej_size_q;
     logic                        s1_rej_price_q;
+    logic signed [31:0]          s1_pos_q;      // pre-read pos_q[ord_req.sym_idx]
+    logic                        s1_fwd_q;      // 1 if S2 committed same sym on the edge S1 loaded
+    logic signed [31:0]          prev_pos_q;    // unconditional latch of S2 next_pos[31:0]
 
     // Stage 2 output register
     logic                        s2_valid_q;
@@ -87,6 +87,7 @@ module tf_risk_check #(
     logic [RATE_W-1:0]                       rate_cnt_q;
 
     logic s2_ready, s1_ready, ord_take;
+    logic s2_step, do_pass, do_rej;
     assign s2_ready  = !s2_valid_q || pass_ready;
     assign s1_ready  = !s1_valid_q || s2_ready;
     assign ord_ready = s1_ready;
@@ -107,11 +108,15 @@ module tf_risk_check #(
             s1_req_q       <= '0;
             s1_rej_size_q  <= 1'b0;
             s1_rej_price_q <= 1'b0;
+            s1_pos_q       <= 32'sd0;
+            s1_fwd_q       <= 1'b0;
         end else if (s1_ready) begin
             s1_valid_q     <= ord_take;
             s1_req_q       <= ord_req;
             s1_rej_size_q  <= in_rej_size;
             s1_rej_price_q <= in_rej_price;
+            s1_pos_q       <= pos_q[ord_req.sym_idx];
+            s1_fwd_q       <= do_pass && (s1_req_q.sym_idx == ord_req.sym_idx);
         end
     end
 
@@ -129,23 +134,25 @@ module tf_risk_check #(
     assign eff_rate_cnt   = !win_nonzero ? '0
                           : (oldest_expired ? (rate_cnt_q - RATE_W'(1)) : rate_cnt_q);
 
+    // Signed 32-bit position stays within [-eff_max_pos, +eff_max_pos], where eff_max_pos <= 2^31-1.
+    // Covers both cfg_max_pos and signed int32 bounds using two comparators instead of four.
+    logic [31:0]        eff_max_pos;
     logic signed [31:0] cur_pos;
     logic signed [34:0] pos_ext, qty_ext, lim_ext, next_pos;
-    assign cur_pos  = pos_q[s1_req_q.sym_idx];
-    assign pos_ext  = {{3{cur_pos[31]}}, cur_pos};
-    assign qty_ext  = {3'b000, s1_req_q.qty};
-    assign lim_ext  = {3'b000, cfg_max_pos};
-    assign next_pos = s1_req_q.side ? (pos_ext - qty_ext) : (pos_ext + qty_ext);
+    assign eff_max_pos = cfg_max_pos[31] ? 32'h7FFF_FFFF : cfg_max_pos;
+    assign cur_pos     = s1_fwd_q ? prev_pos_q : s1_pos_q;
+    assign pos_ext     = {{3{cur_pos[31]}}, cur_pos};
+    assign qty_ext     = {3'b000, s1_req_q.qty};
+    assign lim_ext     = {3'b000, eff_max_pos};
+    assign next_pos    = s1_req_q.side ? (pos_ext - qty_ext) : (pos_ext + qty_ext);
 
     logic r_kill, r_size, r_pos, r_price, r_rate;
     logic [4:0] reason;
-    logic       s2_step, do_pass, do_rej;
     logic       rate_push, rate_pop;
 
     assign r_kill    = cfg_kill_switch || kill_latched_q;
     assign r_size    = s1_rej_size_q;
-    assign r_pos     = (next_pos > lim_ext) || (next_pos < -lim_ext)
-                    || (next_pos > MAX_I32) || (next_pos < MIN_I32);
+    assign r_pos     = (next_pos > lim_ext) || (next_pos < -lim_ext);
     assign r_price   = s1_rej_price_q;
     assign r_rate    = cfg_rate_en && ((cfg_max_orders_per_win == '0) || (eff_rate_cnt >= cfg_max_orders_per_win));
 
@@ -172,6 +179,7 @@ module tf_risk_check #(
             rej_sym            <= '0;
             kill_latched_q     <= 1'b0;
             pos_q              <= '0;
+            prev_pos_q         <= 32'sd0;
             rate_ts_q          <= '0;
             rate_head_ts_q     <= 32'd0;
             rate_head_q        <= '0;
@@ -201,6 +209,7 @@ module tf_risk_check #(
                 rej_sym    <= s1_req_q.sym_idx;
             end
 
+            if (s2_ready) prev_pos_q <= next_pos[31:0];
             if (do_pass) pos_q[s1_req_q.sym_idx] <= next_pos[31:0];
 
             if (!win_nonzero) begin
