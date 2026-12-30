@@ -1,0 +1,22 @@
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 14
+cover: mode cover
+cover: depth 14
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv tf_types_pkg.sv tf_strategy.sv tf_ouch_encoder.sv strat_ouch_formal.sv
+prep -top strat_ouch_formal
+
+[files]
+../../rtl/include/tf_types_pkg.sv
+../../rtl/strat/tf_strategy.sv
+../../rtl/ouch/tf_ouch_encoder.sv
+strat_ouch_formal.sv

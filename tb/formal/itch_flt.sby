@@ -1,0 +1,19 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 10
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv tf_types_pkg.sv tf_itch_decoder.sv tf_symbol_filter.sv itch_flt_formal.sv
+prep -top itch_flt_formal
+
+[files]
+../../rtl/include/tf_types_pkg.sv
+../../rtl/itch/tf_itch_decoder.sv
+../../rtl/itch/tf_symbol_filter.sv
+itch_flt_formal.sv

@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  model-and-rtl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and EDA tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ zlib1g-dev python3 python3-venv curl ca-certificates
+          curl -fsSL https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-29/oss-cad-suite-linux-x64-20261229.tgz -o /tmp/oss-cad-suite.tgz
+          mkdir -p "$HOME/tools"
+          tar -xzf /tmp/oss-cad-suite.tgz -C "$HOME/tools"
+          echo "$HOME/tools/oss-cad-suite/bin" >> "$GITHUB_PATH"
+
+      - name: Install Python test dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install cocotb==2.1.0 pytest==9.2.0
+
+      - name: Build and test C++20 reference model
+        run: |
+          cmake -S model -B model/build -G Ninja
+          cmake --build model/build
+          ctest --test-dir model/build -j 2 --output-on-failure
+
+      - name: Run full lint, Yosys check, Verilator diff, cocotb, and formal suite
+        run: scripts/run_all.sh

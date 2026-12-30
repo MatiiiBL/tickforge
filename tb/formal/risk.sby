@@ -1,0 +1,21 @@
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 14
+cover: mode cover
+cover: depth 14
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv tf_types_pkg.sv tf_risk_check.sv risk_formal.sv
+prep -top risk_formal
+
+[files]
+../../rtl/include/tf_types_pkg.sv
+../../rtl/strat/tf_risk_check.sv
+risk_formal.sv

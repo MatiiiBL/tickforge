@@ -1,0 +1,21 @@
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 20
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv tf_ram_sdp.sv tf_fifo_sync.sv fifo_formal.sv
+prep -top fifo_formal
+
+[files]
+../../rtl/common/tf_ram_sdp.sv
+../../rtl/common/tf_fifo_sync.sv
+fifo_formal.sv

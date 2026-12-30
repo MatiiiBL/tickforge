@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tickforge — FPGA Market Data Replay Dashboard</title>
+<style>
+  :root {
+    --bg: #0f131a; --panel: #161c26; --border: #253042; --text: #e6ecf5;
+    --muted: #8b9ab0; --bid: #22c55e; --bid-bg: rgba(34,197,94,.16);
+    --ask: #ef4444; --ask-bg: rgba(239,68,68,.16); --accent: #38bdf8;
+    --warn: #f59e0b; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+           padding: 14px 20px; border-bottom: 1px solid var(--border); background: #0c1016; }
+  h1 { margin: 0; font-size: 18px; letter-spacing: .4px; }
+  .badge { font-size: 11px; padding: 3px 8px; border-radius: 99px; border: 1px solid var(--warn);
+           color: var(--warn); background: rgba(245,158,11,.08); font-family: var(--mono); }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  button, select, input[type="number"] {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  main { padding: 16px 20px; display: grid; gap: 14px; max-width: 1440px; margin: 0 auto; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .kpi .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+  .kpi .val { font-size: 19px; font-family: var(--mono); margin-top: 3px; font-weight: 600; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+              background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+  .controls input[type="range"] { flex: 1; min-width: 180px; accent-color: var(--accent); }
+  .grid { display: grid; grid-template-columns: 1.1fr 1fr; gap: 14px; }
+  @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; min-width: 0; }
+  .panel h2 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px;
+              display: flex; justify-content: space-between; align-items: center; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  th, td { padding: 5px 8px; text-align: right; border-bottom: 1px solid rgba(37,48,66,.6); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; }
+  .bid { color: var(--bid); } .ask { color: var(--ask); }
+  .bar-cell { position: relative; }
+  .bar { position: absolute; top: 2px; bottom: 2px; right: 0; pointer-events: none; border-radius: 2px; }
+  .bar.bid { background: var(--bid-bg); } .bar.ask { background: var(--ask-bg); }
+  .spread-row td { text-align: center; color: var(--accent); background: rgba(56,189,248,.06); font-size: 11px; }
+  .scroll { max-height: 290px; overflow-y: auto; }
+  .hist-stats { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  footer { padding: 10px 20px 20px; text-align: center; color: var(--muted); font-size: 11px; }
+  .dropzone { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <h1>tickforge Session Replay</h1>
+    <span class="badge">simulated, not measured on hardware</span>
+  </div>
+  <div class="toolbar">
+    <label style="font-size:12px;color:var(--muted)">P&amp;R Fmax (MHz):
+      <input id="fmaxInput" type="number" step="0.1" value="100.0" style="width:76px;font-family:var(--mono)">
+    </label>
+    <input id="fileInput" type="file" accept=".json">
+    <select id="symSelect"><option value="">All / Symbol</option></select>
+  </div>
+</header>
+
+<main>
+  <div class="kpis" id="kpis"></div>
+
+  <div class="controls">
+    <button id="playBtn">Play</button>
+    <button id="stepBtn">Step</button>
+    <button id="resetBtn">Reset</button>
+    <select id="speedSelect">
+      <option value="1">1 ev/tick</option>
+      <option value="5">5 ev/tick</option>
+      <option value="25">25 ev/tick</option>
+      <option value="100">100 ev/tick</option>
+    </select>
+    <input id="scrubber" type="range" min="0" max="0" value="0">
+    <span id="posLabel" style="font-family:var(--mono);font-size:12px;color:var(--muted)">0 / 0</span>
+  </div>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>
+        <span>Top-5 Order Book (<span id="bookSym">—</span>)</span>
+        <span id="bookMeta" style="font-family:var(--mono);font-size:11px"></span>
+      </h2>
+      <table>
+        <thead><tr><th>Level</th><th>Orders</th><th>Qty</th><th>Price ($)</th></tr></thead>
+        <tbody id="bookBody"></tbody>
+      </table>
+    </section>
+
+    <section class="panel">
+      <h2>
+        <span>Order Latency Histogram</span>
+        <select id="latMode">
+          <option value="last">last_in → last_out</option>
+          <option value="first">last_in → first_out</option>
+        </select>
+      </h2>
+      <div class="hist-stats" id="histStats">Load replay.json to view measured cycle latency.</div>
+      <svg id="histSvg" viewBox="0 0 480 210" width="100%" height="210"></svg>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>
+      <span>OUCH 5.0 Emitted Orders (Simulation Only)</span>
+      <span id="ordCount" style="font-family:var(--mono);font-size:11px">0 orders</span>
+    </h2>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>UserRef</th><th>Seq</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Price ($)</th><th>First (cyc / ns)</th><th>Last (cyc / ns)</th></tr>
+        </thead>
+        <tbody id="ordBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="dropzone" id="statusMsg">Attempting to auto-load <code>./replay.json</code>, or pick a file generated by <code>tb_tickforge --replay-json</code>.</div>
+</main>
+
+<footer>
+  tickforge is a simulation-only FPGA portfolio project. Latency = simulated cycles × nextpnr-ecp5 clock period (not measured on physical hardware). No broker, no real orders, no profit claims.
+</footer>
+
+<script>
+let data = null, idx = 0, timer = null;
+const books = {}; // sym -> latest book event
+const $ = id => document.getElementById(id);
+
+function fmtPx(p) { return (p / 10000).toFixed(4); }
+function nsPerCyc() { const f = Math.max(1, parseFloat($("fmaxInput").value) || 100); return 1000 / f; }
+
+function loadReplay(obj) {
+  data = obj; idx = 0; stop();
+  for (const k of Object.keys(books)) delete books[k];
+  const sel = $("symSelect");
+  sel.innerHTML = "";
+  (obj.symbols || []).forEach(s => {
+    const o = document.createElement("option");
+    o.value = s; o.textContent = s; sel.appendChild(o);
+  });
+  const total = (obj.events || []).length;
+  $("scrubber").max = Math.max(0, total);
+  $("scrubber").value = 0;
+  $("statusMsg").textContent = `Loaded ${total} replay events across ${(obj.symbols||[]).length} symbol(s).`;
+  renderKpis(); renderHist(); seekTo(total);
+}
+
+function renderKpis() {
+  const s = (data && data.summary) || {};
+  const items = [
+    ["Frames", s.frames ?? 0], ["Book Updates", s.bk_updates ?? 0],
+    ["Live / Peak", `${s.live ?? 0} / ${s.peak ?? 0}`],
+    ["Collisions", s.collisions ?? 0], ["Table Full", s.table_full ?? 0],
+    ["Order Miss", s.order_miss ?? 0], ["Orders Out", s.orders ?? 0],
+    ["Risk Rejects", s.risk_reject ?? 0], ["Degraded", s.degraded ? "YES" : "NO"],
+  ];
+  $("kpis").innerHTML = items.map(([l, v]) => `<div class="kpi"><div class="lbl">${l}</div><div class="val">${v}</div></div>`).join("");
+}
+
+function seekTo(target) {
+  if (!data) return;
+  const evs = data.events || [];
+  target = Math.max(0, Math.min(evs.length, target));
+  if (target < idx) { idx = 0; for (const k of Object.keys(books)) delete books[k]; }
+  while (idx < target) {
+    const ev = evs[idx++];
+    if (ev.kind === "book" && ev.sym) books[ev.sym] = ev;
+  }
+  $("scrubber").value = idx;
+  $("posLabel").textContent = `${idx} / ${evs.length}`;
+  renderBook(); renderOrders();
+}
+
+function renderBook() {
+  const sym = $("symSelect").value || (data && data.symbols && data.symbols[0]) || "";
+  $("bookSym").textContent = sym || "—";
+  const ev = books[sym];
+  if (!ev) { $("bookBody").innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--muted)">No book state yet</td></tr>`; $("bookMeta").textContent = ""; return; }
+  $("bookMeta").textContent = `cyc ${ev.cyc} | seq ${ev.seq} | type '${ev.type}'`;
+  const maxQ = Math.max(1, ...ev.bid.map(r => r[2]), ...ev.ask.map(r => r[2]));
+  let rows = "";
+  for (let i = 4; i >= 0; i--) {
+    const [v, p, q, c] = ev.ask[i];
+    const w = v ? Math.min(100, (q / maxQ) * 100) : 0;
+    rows += `<tr><td class="ask">A${i+1}</td><td>${v?c:"—"}</td><td class="bar-cell"><div class="bar ask" style="width:${w}%"></div>${v?q:"—"}</td><td class="ask">${v?fmtPx(p):"—"}</td></tr>`;
+  }
+  const b0 = ev.bid[0], a0 = ev.ask[0];
+  const sp = (b0[0] && a0[0]) ? `Spread $${fmtPx(a0[1]-b0[1])}  |  Mid $${fmtPx((a0[1]+b0[1])/2)}` : "One-sided / Empty";
+  rows += `<tr class="spread-row"><td colspan="4">${sp}</td></tr>`;
+  for (let i = 0; i < 5; i++) {
+    const [v, p, q, c] = ev.bid[i];
+    const w = v ? Math.min(100, (q / maxQ) * 100) : 0;
+    rows += `<tr><td class="bid">B${i+1}</td><td>${v?c:"—"}</td><td class="bar-cell"><div class="bar bid" style="width:${w}%"></div>${v?q:"—"}</td><td class="bid">${v?fmtPx(p):"—"}</td></tr>`;
+  }
+  $("bookBody").innerHTML = rows;
+}
+
+function renderOrders() {
+  if (!data) return;
+  const ns = nsPerCyc();
+  const ords = (data.events || []).slice(0, idx).filter(e => e.kind === "order");
+  $("ordCount").textContent = `${ords.length} order(s)`;
+  $("ordBody").innerHTML = ords.slice(-80).reverse().map(o =>
+    `<tr><td>${o.ref}</td><td>${o.seq}</td><td>${o.sym}</td><td class="${o.side==='B'?'bid':'ask'}">${o.side}</td>`+
+    `<td>${o.qty}</td><td>${fmtPx(o.price)}</td><td>${o.lat_first} / ${(o.lat_first*ns).toFixed(1)}</td>`+
+    `<td>${o.lat_last} / ${(o.lat_last*ns).toFixed(1)}</td></tr>`
+  ).join("") || `<tr><td colspan="8" style="text-align:center;color:var(--muted)">No emitted orders up to current index</td></tr>`;
+}
+
+function renderHist() {
+  const svg = $("histSvg");
+  if (!data) { svg.innerHTML = ""; return; }
+  const mode = $("latMode").value;
+  const raw = (mode === "first" ? data.lat_first_cycles : data.lat_last_cycles) || [];
+  if (!raw.length) {
+    $("histStats").textContent = "No order latency samples in this replay.";
+    svg.innerHTML = `<text x="240" y="105" text-anchor="middle" fill="#8b9ab0" font-size="13">No orders emitted</text>`;
+    return;
+  }
+  const sorted = [...raw].sort((a,b) => a-b);
+  const pct = p => sorted[Math.min(sorted.length-1, Math.floor(p * sorted.length))];
+  const ns = nsPerCyc();
+  const min = sorted[0], p50 = pct(0.5), p99 = pct(0.99), max = sorted[sorted.length-1];
+  $("histStats").textContent =
+    `n=${sorted.length}  min=${min} (${(min*ns).toFixed(0)} ns)  p50=${p50} (${(p50*ns).toFixed(0)} ns)  p99=${p99} (${(p99*ns).toFixed(0)} ns)  max=${max} (${(max*ns).toFixed(0)} ns)`;
+
+  const bins = new Map();
+  sorted.forEach(v => bins.set(v, (bins.get(v) || 0) + 1));
+  const keys = [...bins.keys()].sort((a,b) => a-b);
+  const maxC = Math.max(...bins.values());
+  const W = 440, H = 150, ox = 28, oy = 18;
+  const bw = Math.max(4, Math.min(36, W / Math.max(1, keys.length) - 3));
+  let body = `<line x1="${ox}" y1="${oy+H}" x2="${ox+W}" y2="${oy+H}" stroke="#253042"/>`;
+  keys.forEach((k, i) => {
+    const c = bins.get(k);
+    const bh = (c / maxC) * (H - 8);
+    const x = ox + i * (W / keys.length) + 2;
+    const y = oy + H - bh;
+    body += `<rect x="${x}" y="${y}" width="${bw}" height="${bh}" fill="#38bdf8" rx="2"><title>${k} cyc (${(k*ns).toFixed(1)} ns): ${c}</title></rect>`;
+    if (keys.length <= 18 || i % Math.ceil(keys.length / 12) === 0) {
+      body += `<text x="${x + bw/2}" y="${oy+H+15}" text-anchor="middle" fill="#8b9ab0" font-size="10" font-family="monospace">${k}</text>`;
+    }
+  });
+  body += `<text x="${ox+W/2}" y="202" text-anchor="middle" fill="#8b9ab0" font-size="11">cycles (simulated, not measured on hardware)</text>`;
+  svg.innerHTML = body;
+}
+
+function stop() { if (timer) { clearInterval(timer); timer = null; } $("playBtn").textContent = "Play"; }
+$("playBtn").onclick = () => {
+  if (!data) return;
+  if (timer) { stop(); return; }
+  if (idx >= data.events.length) seekTo(0);
+  $("playBtn").textContent = "Pause";
+  timer = setInterval(() => {
+    const step = parseInt($("speedSelect").value, 10) || 1;
+    if (idx >= data.events.length) { stop(); return; }
+    seekTo(idx + step);
+  }, 60);
+};
+$("stepBtn").onclick = () => seekTo(idx + 1);
+$("resetBtn").onclick = () => { stop(); seekTo(0); };
+$("scrubber").oninput = e => { stop(); seekTo(parseInt(e.target.value, 10)); };
+$("symSelect").onchange = renderBook;
+$("latMode").onchange = renderHist;
+$("fmaxInput").onchange = () => { renderHist(); renderOrders(); };
+$("fileInput").onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  f.text().then(t => loadReplay(JSON.parse(t)));
+};
+
+fetch("./replay.json").then(r => r.ok ? r.json() : Promise.reject()).then(loadReplay).catch(() => {});
+</script>
+</body>
+</html>
