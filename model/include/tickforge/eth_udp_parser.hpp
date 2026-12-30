@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <vector>
 
 #include "tickforge/types.hpp"
 
@@ -10,7 +12,8 @@ namespace tickforge {
 
 struct UdpPayload {
     Bytes data;
-    bool err = false;  // udp_tuser_err: the frame ended early or was flagged by the MAC.
+    bool err = false;                    // udp_tuser_err: frame ended early or flagged by MAC.
+    std::vector<std::uint8_t> beat_err;  // Per-64b-UDP-beat error flags (empty when clean).
 };
 
 class EthUdpParser {
@@ -52,6 +55,11 @@ public:
     // started (or carries rx_err) still yields its partial payload with err set, because the RTL is
     // cut-through and has already streamed those bytes. An empty payload yields nothing.
     std::optional<UdpPayload> parse(Bytes frame, bool rx_err = false);
+
+    // Beat-accurate overload: rx_beat_err[b] != 0 marks 64-bit wire beat b (bytes [8*b .. 8*b+7])
+    // as carrying rx_tuser_err = 1. Mirrors tf_eth_udp_parser cut-through header/payload/padding
+    // error propagation across odd and even IPv4 IHL alignments.
+    std::optional<UdpPayload> parse_beats(Bytes frame, std::span<const std::uint8_t> rx_beat_err);
 
     const Stats& stats() const { return stats_; }
 

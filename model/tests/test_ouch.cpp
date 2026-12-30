@@ -58,4 +58,12 @@ TEST(ouch, user_ref_increments_and_never_wraps) {
     CHECK(last.stats().flag_ref_exhausted);
     CHECK_EQ(last.stats().last_user_ref, 0xFFFF'FFFEu);
     CHECK_EQ(last.stats().tx_order, 1u);
+
+    // hw_exact mode latches flag_ref_exhausted immediately when 0xFFFFFFFE is accepted.
+    OuchEncoder hw('0', 0xFFFF'FFFE, true);
+    CHECK(hw.encode(sample()).has_value());
+    CHECK(hw.stats().flag_ref_exhausted);
+    CHECK_EQ(hw.stats().last_user_ref, 0xFFFF'FFFEu);
+    CHECK(!hw.encode(sample()).has_value());
+    CHECK_EQ(hw.stats().tx_order, 1u);
 }

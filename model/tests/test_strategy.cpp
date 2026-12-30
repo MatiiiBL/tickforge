@@ -118,3 +118,36 @@ TEST(strategy, cooldown) {
     CHECK(!wrapping.evaluate(quote(300, 100), 0x1'0000'0007).has_value());
     CHECK(wrapping.evaluate(quote(300, 100), 0x1'0000'0008).has_value());
 }
+
+TEST(strategy, hw_exact_latches_cooldown_duration) {
+    auto config = enabled();
+    config.edge_only = false;
+    config.cooldown_cycles = 100;
+    config.hw_exact = true;
+    Strategy strat(config);
+
+    CHECK(strat.evaluate(quote(300, 100), 10).has_value());
+    // Lowering cooldown mid-flight does not shorten the already-latched countdown in tf_strategy.
+    strat.set_cooldown_cycles(5);
+    CHECK(!strat.evaluate(quote(300, 100), 20).has_value());
+    CHECK(!strat.evaluate(quote(300, 100), 109).has_value());
+    CHECK(strat.evaluate(quote(300, 100), 110).has_value());
+    // New fire latches the new duration (5 cycles).
+    CHECK(!strat.evaluate(quote(300, 100), 114).has_value());
+    CHECK(strat.evaluate(quote(300, 100), 115).has_value());
+
+    // Disabling cooldown bypasses the gate without canceling the countdown if re-enabled.
+    strat.set_cooldown_cycles(50);
+    CHECK(strat.evaluate(quote(300, 100), 200).has_value());
+    strat.set_cooldown_cycles(0);
+    CHECK(strat.evaluate(quote(300, 100), 205).has_value());
+    strat.set_cooldown_cycles(10);
+    CHECK(!strat.evaluate(quote(300, 100), 249).has_value());
+    CHECK(strat.evaluate(quote(300, 100), 250).has_value());
+
+    // 32-bit cycle wraparound with hw_exact countdown.
+    Strategy wrap(config);
+    CHECK(wrap.evaluate(quote(300, 100), 0xFFFF'FFF0).has_value());
+    CHECK(!wrap.evaluate(quote(300, 100), 0x0000'0053).has_value());  // delta = 99
+    CHECK(wrap.evaluate(quote(300, 100), 0x0000'0054).has_value());   // delta = 100
+}

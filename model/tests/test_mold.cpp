@@ -202,3 +202,48 @@ TEST(mold, errored_packet_keeps_complete_blocks) {
     CHECK_EQ(parser.stats().pkt_err, 2u);
     CHECK_EQ(parser.stats().malformed_pkt, 0u);
 }
+
+TEST(mold, parse_beats_drops_errored_and_later_beats) {
+    // Packet layout: [0..19] 20 B header, [20..40] msg 1 (2B len + 19B 'D'), [41..61] msg 2 (2B len + 19B 'D').
+    const ByteVec pkt = mold(1, {kD, kD});  // 62 B -> 8 beats (0..7)
+    {
+        // Error on beat 2 (bytes 16..23) damages the header (< 20 usable bytes): pkt_err only.
+        auto parser = make_parser();
+        const auto res = parser.parse_beats(pkt, std::vector<std::uint8_t>{0, 0, 1});
+        CHECK(res.messages.empty());
+        CHECK(!res.request);
+        CHECK_EQ(parser.stats().pkt_err, 1u);
+        CHECK_EQ(parser.stats().malformed_pkt, 0u);
+        CHECK_EQ(parser.stats().gap, 0u);
+        CHECK_EQ(parser.stats().session_err, 0u);
+        CHECK_EQ(parser.stats().expected_seq, 1u);
+    }
+    {
+        // Error on beat 5 (bytes 40..47) touches msg 1's last byte (offset 40): msg 1 discarded.
+        auto parser = make_parser();
+        const auto res = parser.parse_beats(pkt, std::vector<std::uint8_t>{0, 0, 0, 0, 0, 1});
+        CHECK(res.messages.empty());
+        CHECK_EQ(parser.stats().pkt_err, 1u);
+        CHECK_EQ(parser.stats().truncated, 0u);
+        CHECK_EQ(parser.stats().expected_seq, 1u);
+    }
+    {
+        // Error on beat 6 (bytes 48..55) spares msg 1 [20..40] and discards msg 2 [41..61].
+        auto parser = make_parser();
+        const auto res = parser.parse_beats(pkt, std::vector<std::uint8_t>{0, 0, 0, 0, 0, 0, 1});
+        CHECK(seqs(res) == (Seqs{1}));
+        CHECK_EQ(parser.stats().pkt_err, 1u);
+        CHECK_EQ(parser.stats().truncated, 0u);
+        CHECK_EQ(parser.stats().expected_seq, 2u);
+    }
+    {
+        // Trailing garbage on an errored beat is suppressed from trailing_byte.
+        ByteVec with_trail = mold(1, {kD});  // 41 B
+        with_trail.resize(52, 0xEE);         // Trailing bytes span beats 5..6
+        auto parser = make_parser();
+        const auto res = parser.parse_beats(with_trail, std::vector<std::uint8_t>{0, 0, 0, 0, 0, 0, 1});
+        CHECK(seqs(res) == (Seqs{1}));
+        CHECK_EQ(parser.stats().pkt_err, 1u);
+        CHECK_EQ(parser.stats().trailing_byte, 0u);
+    }
+}

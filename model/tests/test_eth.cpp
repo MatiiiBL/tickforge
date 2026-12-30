@@ -136,3 +136,95 @@ TEST(eth, truncated_frame_streams_partial_payload_with_error) {
     CHECK_EQ(parser.stats().drop_err, 1u);
     CHECK_EQ(parser.stats().udp_pass, 0u);
 }
+
+TEST(eth, parse_beats_odd_and_even_ihl_errors) {
+    // Odd IHL (5 words, 42 B header): hdr_last_beat = 5, room = 6, sh = 2.
+    ByteVec odd_pay(24);
+    for (std::size_t i = 0; i < odd_pay.size(); ++i) odd_pay[i] = static_cast<std::uint8_t>(0x10 + i);
+    ByteVec odd_frame = frame_of(odd_pay, 0);  // 66 B (9 beats: 0..8)
+    {
+        EthUdpParser parser({});
+        std::vector<std::uint8_t> err(9, 0);
+        err[3] = 1;  // Header error before hdr_last_beat: emits only room=6 bytes from beat 5.
+        const auto udp = parser.parse_beats(odd_frame, err);
+        CHECK(udp && udp->err && udp->data.size() == 6);
+        CHECK(udp && udp->beat_err == (std::vector<std::uint8_t>{1}));
+        CHECK_EQ(parser.stats().drop_err, 1u);
+    }
+    {
+        EthUdpParser parser({});
+        std::vector<std::uint8_t> err(9, 0);
+        err[6] = 1;  // Mid-payload beat 6 keeps 6 carried + sh=2 bytes = 8 B.
+        const auto udp = parser.parse_beats(odd_frame, err);
+        CHECK(udp && udp->err && udp->data.size() == 8);
+        CHECK(udp && udp->beat_err == (std::vector<std::uint8_t>{1}));
+    }
+    {
+        EthUdpParser parser({});
+        std::vector<std::uint8_t> err(9, 0);
+        err[7] = 1;  // Beat 7 completes word 1: 16 B streamed, beat 1 flagged.
+        const auto udp = parser.parse_beats(odd_frame, err);
+        CHECK(udp && udp->err && udp->data.size() == 16);
+        CHECK(udp && udp->beat_err == (std::vector<std::uint8_t>{0, 1}));
+    }
+    {
+        // Trailing Ethernet padding error (ST_HOLD): final buffered word is marked err.
+        ByteVec padded = frame_of(ByteVec{1, 2, 3, 4, 5, 6, 7, 8, 9}, 0);  // 51 B -> padded to 60 B (8 beats)
+        padded.resize(60, 0);
+        EthUdpParser parser({});
+        std::vector<std::uint8_t> err(8, 0);
+        err[7] = 1;  // Bytes 56..59 are padding after byte 50.
+        const auto udp = parser.parse_beats(padded, err);
+        CHECK(udp && udp->err && udp->data.size() == 9);
+        CHECK(udp && udp->beat_err == (std::vector<std::uint8_t>{0, 1}));
+    }
+
+    // Even IHL (6 words, 46 B header): hdr_last_beat = 5, room = 2, sh = 6.
+    ByteVec even_frame = frame_of(odd_pay, 4);  // 70 B (9 beats: 0..8)
+    {
+        EthUdpParser parser({});
+        std::vector<std::uint8_t> err(9, 0);
+        err[5] = 1;  // Header beat 5 emits room=2 bytes.
+        const auto udp = parser.parse_beats(even_frame, err);
+        CHECK(udp && udp->err && udp->data.size() == 2);
+        CHECK(udp && udp->beat_err == (std::vector<std::uint8_t>{1}));
+    }
+    {
+        EthUdpParser parser({});
+        std::vector<std::uint8_t> err(9, 0);
+        err[6] = 1;  // Beat 6 emits 2 carried + sh=6 = 8 B.
+        const auto udp = parser.parse_beats(even_frame, err);
+        CHECK(udp && udp->err && udp->data.size() == 8);
+        CHECK(udp && udp->beat_err == (std::vector<std::uint8_t>{1}));
+    }
+    {
+        // Truncation without rx_tuser_err flags drop_len and marks final output beat err.
+        ByteVec trunc = frame_of(odd_pay, 0);
+        trunc.resize(55);
+        EthUdpParser parser({});
+        const auto udp = parser.parse_beats(trunc, {});
+        CHECK(udp && udp->err && udp->data.size() == 13);
+        CHECK(udp && udp->beat_err == (std::vector<std::uint8_t>{0, 1}));
+        CHECK_EQ(parser.stats().drop_len, 1u);
+    }
+    {
+        // Header checksum failure still wins over rx_tuser_err, matching tf_eth_udp_parser.
+        ByteVec bad = odd_frame;
+        bad[25] ^= 1;
+        EthUdpParser parser({});
+        std::vector<std::uint8_t> err(9, 0);
+        err[6] = 1;
+        CHECK(!parser.parse_beats(bad, err).has_value());
+        CHECK_EQ(parser.stats().drop_csum, 1u);
+        CHECK_EQ(parser.stats().drop_err, 0u);
+    }
+    {
+        // Out-of-frame beat_err index is ignored.
+        EthUdpParser parser({});
+        std::vector<std::uint8_t> err(12, 0);
+        err[10] = 1;
+        const auto udp = parser.parse_beats(odd_frame, err);
+        CHECK(udp && !udp->err && udp->beat_err.empty() && udp->data.size() == odd_pay.size());
+        CHECK_EQ(parser.stats().udp_pass, 1u);
+    }
+}

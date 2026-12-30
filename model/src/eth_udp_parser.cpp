@@ -1,5 +1,7 @@
 #include "tickforge/eth_udp_parser.hpp"
 
+#include <algorithm>
+
 namespace tickforge {
 
 namespace {
@@ -19,28 +21,59 @@ bool ipv4_checksum_ok(Bytes header) {
     return sum == 0xFFFF;
 }
 
+std::vector<std::uint8_t> final_beat_err(std::size_t streamed) {
+    std::vector<std::uint8_t> err((streamed + 7) / 8, 0);
+    if (!err.empty()) {
+        err.back() = 1;
+    }
+    return err;
+}
+
 }  // namespace
 
 std::optional<UdpPayload> EthUdpParser::parse(Bytes frame, bool rx_err) {
+    if (!rx_err) {
+        return parse_beats(frame, {});
+    }
+    const std::size_t n_beats = std::max<std::size_t>(1, (frame.size() + 7) / 8);
+    std::vector<std::uint8_t> beat_err(n_beats, 0);
+    beat_err.back() = 1;
+    return parse_beats(frame, beat_err);
+}
+
+std::optional<UdpPayload> EthUdpParser::parse_beats(Bytes frame, std::span<const std::uint8_t> rx_beat_err) {
     ++stats_.rx_pkt;
     const auto drop = [](std::uint64_t& counter) -> std::optional<UdpPayload> {
         ++counter;
         return std::nullopt;
     };
+    const auto find_first_err = [&](std::size_t max_beats) -> std::optional<std::size_t> {
+        const std::size_t limit = std::min(max_beats, rx_beat_err.size());
+        for (std::size_t b = 0; b < limit; ++b) {
+            if (rx_beat_err[b] != 0) {
+                return b;
+            }
+        }
+        return std::nullopt;
+    };
+
+    const std::size_t n_beats = (frame.size() + 7) / 8;
+    const auto first_err = find_first_err(n_beats);
 
     if (frame.size() < kMinFrameLen) {
-        return drop(rx_err ? stats_.drop_err : stats_.drop_len);
+        return drop(first_err ? stats_.drop_err : stats_.drop_len);
     }
     if (read_be<2>(frame, 12) != 0x0800) {
         return drop(stats_.drop_eth);
     }
-    const std::size_t ihl_bytes = (frame[kEthLen] & 0x0Fu) * 4u;
+    const std::size_t ihl_words = frame[kEthLen] & 0x0Fu;
+    const std::size_t ihl_bytes = ihl_words * 4u;
     if ((frame[kEthLen] >> 4) != 4 || ihl_bytes < 20) {
         return drop(stats_.drop_ip);
     }
     const std::size_t payload_offset = kEthLen + ihl_bytes + kUdpHeaderLen;
     if (frame.size() < payload_offset) {  // IP options pushed the UDP header past the frame end.
-        return drop(rx_err ? stats_.drop_err : stats_.drop_len);
+        return drop(first_err ? stats_.drop_err : stats_.drop_len);
     }
     if (!ipv4_checksum_ok(frame.subspan(kEthLen, ihl_bytes))) {
         return drop(stats_.drop_csum);
@@ -67,19 +100,48 @@ std::optional<UdpPayload> EthUdpParser::parse(Bytes frame, bool rx_err) {
     const std::size_t payload_len = udp_len - kUdpHeaderLen;
     const std::size_t available = frame.size() - payload_offset;
     const bool truncated = available < payload_len;
-    if (truncated || rx_err) {
-        ++(rx_err ? stats_.drop_err : stats_.drop_len);
-        const std::size_t streamed = truncated ? available : payload_len;
+
+    // tf_eth_udp_parser alignment: odd IHL starts payload at lane 2 (sh=2, room=6),
+    // even IHL starts payload at lane 6 (sh=6, room=2).
+    const bool odd_ihl = (ihl_words & 1u) != 0;
+    const std::size_t sh = odd_ihl ? 2 : 6;
+    const std::size_t hdr_last_beat = payload_offset / 8;
+
+    if (first_err) {
+        ++stats_.drop_err;
+        const std::size_t b = *first_err;
+        std::size_t streamed = 0;
+        if (b <= hdr_last_beat) {
+            // Header error: emit only payload bytes present in hdr_last_beat (0..room).
+            const std::size_t hdr_beat_end = std::min(frame.size(), (hdr_last_beat + 1) * 8);
+            streamed = std::min(payload_len, hdr_beat_end - payload_offset);
+        } else if (b * 8 < payload_offset + payload_len) {
+            // Mid-payload error: cut-through word on beat b keeps carried residue + up to sh bytes.
+            const std::size_t beat_end = std::min(frame.size(), b * 8 + sh);
+            streamed = std::min(payload_len, beat_end - payload_offset);
+        } else {
+            // Error in trailing Ethernet padding (ST_HOLD): final word is already buffered and marked err.
+            streamed = std::min(payload_len, available);
+        }
         if (streamed == 0) {
             return std::nullopt;
         }
-        return UdpPayload{frame.subspan(payload_offset, streamed), true};
+        return UdpPayload{frame.subspan(payload_offset, streamed), true, final_beat_err(streamed)};
     }
+
+    if (truncated) {
+        ++stats_.drop_len;
+        if (available == 0) {
+            return std::nullopt;
+        }
+        return UdpPayload{frame.subspan(payload_offset, available), true, final_beat_err(available)};
+    }
+
     ++stats_.udp_pass;
     if (payload_len == 0) {  // No beats to stream, so the MoldUDP64 stage never sees this packet.
         return std::nullopt;
     }
-    return UdpPayload{frame.subspan(payload_offset, payload_len), false};
+    return UdpPayload{frame.subspan(payload_offset, payload_len), false, {}};
 }
 
 }  // namespace tickforge

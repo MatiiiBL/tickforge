@@ -26,7 +26,26 @@ std::optional<Side> Strategy::signal(const BookUpdate& update) const {
     return buy ? Side::Buy : Side::Sell;
 }
 
+void Strategy::advance_cooldowns(std::uint64_t cycle) {
+    if (!has_cycle_) {
+        has_cycle_ = true;
+        last_cycle_ = cycle;
+        return;
+    }
+    const std::uint64_t elapsed = (cycle >= last_cycle_)
+                                      ? (cycle - last_cycle_)
+                                      : std::uint64_t{static_cast<std::uint32_t>(cycle) -
+                                                      static_cast<std::uint32_t>(last_cycle_)};
+    last_cycle_ = cycle;
+    for (auto& sym : state_) {
+        sym.cd_left = elapsed >= sym.cd_left ? 0 : sym.cd_left - static_cast<std::uint32_t>(elapsed);
+    }
+}
+
 std::optional<OrderReq> Strategy::evaluate(const BookUpdate& update, std::uint64_t cycle) {
+    if (config_.hw_exact) {
+        advance_cooldowns(cycle);
+    }
     if (!config_.enabled || !(update.bbo_changed || config_.eval_on_any)) {
         return std::nullopt;
     }
@@ -38,14 +57,25 @@ std::optional<OrderReq> Strategy::evaluate(const BookUpdate& update, std::uint64
     if (!side || (config_.edge_only && !is_edge)) {
         return std::nullopt;
     }
-    // 32-bit modular subtraction, as in the RTL. A symbol that never fired has no cooldown.
-    const auto now = static_cast<std::uint32_t>(cycle);
-    if (config_.cooldown_cycles != 0 && state.last_fire_cycle &&
-        now - *state.last_fire_cycle < config_.cooldown_cycles) {
-        ++stats_.cooldown_skip;
-        return std::nullopt;
+    if (config_.hw_exact) {
+        // Matches tf_strategy's cd_left_q countdown latched at fire time.
+        if (config_.cooldown_cycles != 0 && state.cd_left != 0) {
+            ++stats_.cooldown_skip;
+            return std::nullopt;
+        }
+        if (config_.cooldown_cycles > 1) {
+            state.cd_left = config_.cooldown_cycles;
+        }
+    } else {
+        // 32-bit modular subtraction. A symbol that never fired has no cooldown.
+        const auto now = static_cast<std::uint32_t>(cycle);
+        if (config_.cooldown_cycles != 0 && state.last_fire_cycle &&
+            now - *state.last_fire_cycle < config_.cooldown_cycles) {
+            ++stats_.cooldown_skip;
+            return std::nullopt;
+        }
+        state.last_fire_cycle = now;
     }
-    state.last_fire_cycle = now;
 
     const bool buy = *side == Side::Buy;
     ++(buy ? stats_.buy_sig : stats_.sell_sig);
@@ -70,6 +100,17 @@ void RiskCheck::clear_kill() {
     }
 }
 
+void RiskCheck::set_rate_config(bool rate_en, std::uint8_t max_orders_per_win, std::uint32_t rate_window_cycles) {
+    config_.rate_en = rate_en;
+    config_.max_orders_per_win = max_orders_per_win;
+    config_.rate_window_cycles = rate_window_cycles;
+    if (config_.hw_exact && rate_window_cycles == 0) {
+        rate_head_ = 0;
+        rate_tail_ = 0;
+        rate_count_ = 0;
+    }
+}
+
 std::uint8_t RiskCheck::check(const OrderReq& req, std::uint64_t cycle) {
     std::uint8_t reason = 0;
     const auto reject_if = [&](bool failed, std::uint8_t bit, std::uint64_t& counter) {
@@ -82,7 +123,9 @@ std::uint8_t RiskCheck::check(const OrderReq& req, std::uint64_t cycle) {
     reject_if(kill_switch_ || kill_latched_, kRejKill, stats_.rej_kill);
     reject_if(req.qty == 0 || req.qty > config_.max_order_qty || req.qty > kOuchMaxQty, kRejSize, stats_.rej_size);
 
-    const std::int64_t limit = config_.max_pos;
+    const std::int64_t limit = (config_.hw_exact && config_.max_pos > 0x7FFF'FFFFu)
+                                   ? std::int64_t{0x7FFF'FFFF}
+                                   : std::int64_t{config_.max_pos};
     const std::int64_t delta = req.side == Side::Sell ? -std::int64_t{req.qty} : std::int64_t{req.qty};
     const std::int64_t next_pos = position_[req.sym_idx] + delta;
     reject_if(next_pos > limit || next_pos < -limit, kRejPos, stats_.rej_pos);
@@ -90,6 +133,64 @@ std::uint8_t RiskCheck::check(const OrderReq& req, std::uint64_t cycle) {
     reject_if(req.price == 0 || req.price > kOuchMaxPrice || req.price < config_.price_min[req.sym_idx] ||
                   req.price > config_.price_max[req.sym_idx],
               kRejPrice, stats_.rej_price);
+
+    if (config_.hw_exact) {
+        const auto now = static_cast<std::uint32_t>(cycle);
+        const bool win_nonzero = config_.rate_window_cycles != 0;
+        if (!win_nonzero) {
+            rate_head_ = 0;
+            rate_tail_ = 0;
+            rate_count_ = 0;
+        } else if (has_rate_cycle_) {
+            const std::uint64_t advance =
+                (cycle >= last_rate_cycle64_)
+                    ? (cycle - last_rate_cycle64_)
+                    : std::uint64_t{static_cast<std::uint32_t>(now - last_rate_cycle_)};
+            const std::uint64_t steps = std::min<std::uint64_t>(advance, kRateSlots);
+            // Replay up to kRateSlots clock edges strictly before `now` so FIFO-head expiry matches
+            // tf_risk_check's one-pop-per-cycle rule across arbitrary event gaps.
+            for (std::uint64_t rem = steps; rem > 0 && rate_count_ > 0; --rem) {
+                const std::uint32_t edge = static_cast<std::uint32_t>(now - static_cast<std::uint32_t>(rem));
+                if (static_cast<std::uint32_t>(edge - rate_ring_[rate_head_]) >= config_.rate_window_cycles) {
+                    rate_head_ = (rate_head_ + 1) % kRateSlots;
+                    --rate_count_;
+                }
+            }
+        }
+        const bool oldest_expired =
+            win_nonzero && rate_count_ != 0 &&
+            static_cast<std::uint32_t>(now - rate_ring_[rate_head_]) >= config_.rate_window_cycles;
+        const std::size_t eff_rate_cnt = !win_nonzero ? 0 : (oldest_expired ? rate_count_ - 1 : rate_count_);
+        reject_if(config_.rate_en && (!win_nonzero || config_.max_orders_per_win == 0 ||
+                                      eff_rate_cnt >= config_.max_orders_per_win),
+                  kRejRate, stats_.rej_rate);
+
+        has_rate_cycle_ = true;
+        last_rate_cycle_ = now;
+        last_rate_cycle64_ = cycle;
+
+        if (reason != 0) {
+            if (win_nonzero && oldest_expired) {
+                rate_head_ = (rate_head_ + 1) % kRateSlots;
+                --rate_count_;
+            }
+            ++stats_.reject;
+            return reason;
+        }
+        ++stats_.pass;
+        position_[req.sym_idx] = next_pos;
+        if (win_nonzero) {
+            const bool rate_overwrite = !oldest_expired && rate_count_ == kRateSlots;
+            if (oldest_expired || rate_overwrite) {
+                rate_head_ = (rate_head_ + 1) % kRateSlots;
+                --rate_count_;
+            }
+            rate_ring_[rate_tail_] = now;
+            rate_tail_ = (rate_tail_ + 1) % kRateSlots;
+            ++rate_count_;
+        }
+        return 0;
+    }
 
     const auto in_window = std::count_if(emitted_.begin(), emitted_.end(), [&](const auto& emitted) {
         return emitted && cycle - *emitted < config_.rate_window_cycles;
@@ -110,13 +211,16 @@ std::uint8_t RiskCheck::check(const OrderReq& req, std::uint64_t cycle) {
 }
 
 std::optional<OuchBytes> OuchEncoder::encode(const OrderReq& req) {
-    if (next_user_ref_ == 0xFFFF'FFFF) {
+    if ((hw_exact_ && stats_.flag_ref_exhausted) || next_user_ref_ == 0xFFFF'FFFF) {
         stats_.flag_ref_exhausted = true;
         return std::nullopt;
     }
     const std::uint32_t user_ref = next_user_ref_++;
     ++stats_.tx_order;
     stats_.last_user_ref = user_ref;
+    if (hw_exact_ && user_ref == 0xFFFF'FFFE) {
+        stats_.flag_ref_exhausted = true;
+    }
 
     OuchBytes out{};  // Zero fill covers the empty appendage length at offset 45.
     out[0] = 'O';

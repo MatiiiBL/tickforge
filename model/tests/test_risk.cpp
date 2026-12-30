@@ -121,3 +121,61 @@ TEST(risk, all_reasons_are_reported_together) {
     CHECK_EQ(risk.stats().pass, 0u);
     CHECK_EQ(risk.position(0), 0);
 }
+
+TEST(risk, hw_exact_pos_clamp_wrap_and_fifo_ring) {
+    // 1. max_pos clamps to INT32_MAX (0x7FFF_FFFF) matching tf_risk_check.
+    auto cfg = relaxed();
+    cfg.hw_exact = true;
+    cfg.max_pos = 0x8000'0000u;
+    RiskCheck pos_risk(cfg);
+    std::uint32_t rem = 0x7FFF'FFFFu;
+    while (rem > 0) {
+        const std::uint32_t qty = rem < 999'999u ? rem : 999'999u;
+        CHECK_EQ(pos_risk.check(order(B, qty), 0), 0);
+        rem -= qty;
+    }
+    CHECK_EQ(pos_risk.position(0), static_cast<std::int64_t>(0x7FFF'FFFFu));
+    CHECK_EQ(pos_risk.check(order(B, 1), 0), kRejPos);
+
+    // 2. 32-bit cycle wraparound inside the rate window.
+    auto rate_cfg = relaxed();
+    rate_cfg.hw_exact = true;
+    rate_cfg.rate_en = true;
+    rate_cfg.max_orders_per_win = 1;
+    rate_cfg.rate_window_cycles = 100;
+    RiskCheck wrap(rate_cfg);
+    CHECK_EQ(wrap.check(order(B, 1), 0xFFFF'FFF0), 0);
+    CHECK_EQ(wrap.check(order(B, 1), 0x0000'0053), kRejRate);  // delta = 99
+    CHECK_EQ(wrap.check(order(B, 1), 0x0000'0054), 0);         // delta = 100
+
+    // 3. Clearing rate ring when window=0, even while rate_en=false.
+    rate_cfg.rate_en = false;
+    RiskCheck ring(rate_cfg);
+    CHECK_EQ(ring.check(order(B, 1), 0), 0);
+    CHECK_EQ(ring.check(order(B, 1), 1), 0);
+    CHECK_EQ(ring.rate_ring_count(), 2u);
+    ring.set_rate_config(false, 1, 0);
+    CHECK_EQ(ring.rate_ring_count(), 0u);
+    ring.set_rate_config(true, 1, 100);
+    CHECK_EQ(ring.check(order(B, 1), 2), 0);  // Old entries were cleared when window hit 0.
+
+    // 4. Overwrite-oldest ring when full even while rate_en=false.
+    ring.set_rate_config(false, 16, 1000);
+    for (std::uint64_t c = 10; c < 30; ++c) {
+        CHECK_EQ(ring.check(order(B, 1), c), 0);
+    }
+    CHECK_EQ(ring.rate_ring_count(), RiskCheck::kRateSlots);
+
+    // 5. FIFO-head pops at most 1 entry per cycle when multiple entries share the same expiry edge.
+    auto burst_cfg = relaxed();
+    burst_cfg.hw_exact = true;
+    burst_cfg.rate_en = true;
+    burst_cfg.max_orders_per_win = 16;
+    burst_cfg.rate_window_cycles = 100;
+    RiskCheck burst(burst_cfg);
+    for (int i = 0; i < 16; ++i) CHECK_EQ(burst.check(order(B, 1), 0), 0);
+    CHECK_EQ(burst.check(order(B, 1), 99), kRejRate);
+    CHECK_EQ(burst.check(order(B, 1), 100), 0);  // 1 pops -> 15 -> push 100 -> 16
+    CHECK_EQ(burst.check(order(B, 1), 101), 0);  // 1 pops -> 15 -> push 101 -> 16
+    CHECK_EQ(burst.check(order(B, 1), 116), 0);
+}

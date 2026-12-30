@@ -32,6 +32,16 @@ cmp golden.jsonl bounded.jsonl
 - `--unbounded` (default) is the exact golden book.
 - `--bounded` is the hardware-exact book: same hash, table sizes, overflow policies and counters as
   `tf_order_book`. Resize it with `--order-sets`, `--order-ways` and `--level-depth`.
+- `--cycle-mode` switches from ITCH timestamp pacing to explicit cycle/event mode (uses `"rx_cycle"`
+  from frame JSONL when present, otherwise accumulates `--beat-cycles` per 64-bit beat, default `8`,
+  and emits `"cycle"` in trace JSONL).
+- `--hw-exact` enables RTL-exact edge semantics in `Strategy`, `RiskCheck`, and `OuchEncoder`
+  (latched cooldown duration, `INT32_MAX` `max_pos` clamp, 32-bit `cycle_cnt` wrap, FIFO-head rate
+  ring cleared on `window=0`, and `flag_ref_exhausted` latched on `0xFFFFFFFE`).
+- `--sat-counters` clamps emitted `stat_*` counters to 32 bits (`UINT32_MAX`).
+- Frame JSONL accepts optional `"beat_err": [0, 1, ...]` or `"err_beat": k` for per-64-bit-beat
+  transport error injection via `EthUdpParser::parse_beats` / `MoldUdp64Parser::parse_beats`, plus
+  optional `"rx_cycle"` and `"req_ready"`.
 - Input is length-prefixed ITCH (plain, gzip, or `-` for stdin) or frame JSONL. The format is detected.
 - `MODE.manifest.json` lists the options (`model_args`) and expected counters for each generated file.
 - `--help` lists everything else.
@@ -65,8 +75,12 @@ differs will show up as a mismatch:
    bad-length tail show up as a gap on the next packet.
 3. A heartbeat or end-of-session packet that reveals a gap also sets `expected_seq = pkt_seq`, unless
    `cfg_drop_on_gap` is set.
-4. With `udp_tuser_err`, the packet-level model delivers complete blocks and only `stat_pkt_err_cnt`
-   counts (not truncated, trailing or malformed). In RTL, bytes from an errored beat are never used.
+4. Legacy packet-level `parse(payload, true)` delivers complete blocks and only `stat_pkt_err_cnt`
+   counts (not truncated, trailing or malformed). Beat-accurate `parse_beats` (enabled by `"beat_err"`
+   or `"err_beat"` in frame JSONL) mirrors `tf_eth_udp_parser` cut-through realignment across odd/even
+   IPv4 IHL and `tf_moldudp64_parser` dropping every byte from the first errored 64-bit beat onward
+   (a damaged `< 20 B` header drops the whole packet with `stat_pkt_err_cnt` only; earlier complete
+   messages are kept and advance `expected_seq`).
 5. `stat_trailing_byte_cnt` counts bytes, not packets.
 
 **Decoder and filter**
@@ -94,12 +108,15 @@ differs will show up as a mismatch:
 15. The cooldown does not apply before a symbol's first order. An edge suppressed by the cooldown is not retried.
 16. `stat_buy_sig_cnt` and `stat_sell_sig_cnt` count emitted orders.
 17. `cfg_rate_window_cycles = 0` with `cfg_rate_en = 1` fails closed and rejects all orders, matching `tf_risk_check`.
-18. `UserRefNum` `0xFFFFFFFF` is never sent. In RTL, `flag_ref_exhausted` latches when `0xFFFFFFFE` is accepted; in the C++ model, on the next call.
+18. `UserRefNum` `0xFFFFFFFF` is never sent. In RTL and `--hw-exact` mode, `flag_ref_exhausted` latches
+    when `0xFFFFFFFE` is accepted; in the default C++ model, on the next call.
 19. Note: `tf_symbol_filter` treats `cfg_static_locate_en[i] = 1` as permanently overriding `'R'` (and binds/halts all matching slots if duplicate names/locates are configured); the C++ model lets `'R'` overwrite a static locate and picks the lowest slot index. Unique configured symbols with `'R'` learning match identically.
 
-Not modelled: cycle timing, `rx_ts`, backpressure, `stat_req_drop_cnt` and `init_done`. Cooldown and rate
-checks need a clock, so the CLI uses ITCH timestamp / `--clock-ns`. Counters are 64 bits wide here; the
-RTL's saturate at 32.
+Default mode derives cooldown/rate cycles from ITCH timestamp / `--clock-ns` and uses 64-bit counters;
+pass `--cycle-mode`, `--hw-exact`, and `--sat-counters` to exercise explicit wire/event cycles,
+RTL-exact strategy/risk/OUCH edge behavior, and 32-bit saturating counters. Still not modelled:
+internal pipeline latency in cycles, `rx_ts` latching, stream backpressure, and `init_done`. Gap
+request dropping (`stat_req_drop_cnt`) is modelled via `Engine::on_gap_request` / `"req_ready"`.
 
 ## Full-day replay of real data
 

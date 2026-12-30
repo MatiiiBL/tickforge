@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "tickforge/types.hpp"
@@ -80,12 +81,20 @@ public:
 
     explicit MoldUdp64Parser(const Config& config);
 
-    // Parses one UDP payload. `udp_err` is udp_tuser_err from the Ethernet stage.
+    // Parses one UDP payload. Legacy frame-level `udp_err` delivers complete blocks.
     Result parse(Bytes payload, bool udp_err = false);
+
+    // Beat-accurate overload matching tf_moldudp64_parser: udp_beat_err[b] != 0 marks 64-bit UDP
+    // payload beat b (bytes [8*b .. 8*b+7]) as carrying udp_tuser_err = 1. Every byte of an errored
+    // beat and any later beat is unusable; messages completed strictly before that beat are kept,
+    // while a damaged header (< 20 usable bytes) drops the entire packet with stat_pkt_err_cnt only.
+    Result parse_beats(Bytes payload, std::span<const std::uint8_t> udp_beat_err);
 
     const Stats& stats() const { return stats_; }
 
 private:
+    Result parse_impl(Bytes payload, std::size_t usable_len, bool udp_err);
+
     Config config_;
     std::optional<Session> session_;
     Stats stats_;

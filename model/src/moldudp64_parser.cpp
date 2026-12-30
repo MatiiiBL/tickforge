@@ -24,12 +24,28 @@ MoldUdp64Parser::MoldUdp64Parser(const Config& config) : config_(config), sessio
 }
 
 MoldUdp64Parser::Result MoldUdp64Parser::parse(Bytes payload, bool udp_err) {
+    return parse_impl(payload, payload.size(), udp_err);
+}
+
+MoldUdp64Parser::Result MoldUdp64Parser::parse_beats(Bytes payload, std::span<const std::uint8_t> udp_beat_err) {
+    const std::size_t n_beats = (payload.size() + 7) / 8;
+    const std::size_t limit = std::min(n_beats, udp_beat_err.size());
+    for (std::size_t b = 0; b < limit; ++b) {
+        if (udp_beat_err[b] != 0) {
+            return parse_impl(payload, std::min(payload.size(), b * 8), true);
+        }
+    }
+    return parse_impl(payload, payload.size(), false);
+}
+
+MoldUdp64Parser::Result MoldUdp64Parser::parse_impl(Bytes payload, std::size_t usable_len, bool udp_err) {
     Result result;
     ++stats_.pkt;
     if (udp_err) {
         ++stats_.pkt_err;
     }
-    if (payload.size() < kHeaderLen) {
+    const Bytes view = payload.subspan(0, usable_len);
+    if (view.size() < kHeaderLen) {
         if (!udp_err) {
             ++stats_.malformed_pkt;
         }
@@ -37,7 +53,7 @@ MoldUdp64Parser::Result MoldUdp64Parser::parse(Bytes payload, bool udp_err) {
     }
 
     Session session{};
-    std::copy_n(payload.begin(), session.size(), session.begin());
+    std::copy_n(view.begin(), session.size(), session.begin());
     if (!session_) {
         session_ = session;
     }
@@ -46,8 +62,8 @@ MoldUdp64Parser::Result MoldUdp64Parser::parse(Bytes payload, bool udp_err) {
         return result;
     }
 
-    const std::uint64_t pkt_seq = read_be<8>(payload, 10);
-    const std::uint16_t msg_count = static_cast<std::uint16_t>(read_be<2>(payload, 18));
+    const std::uint64_t pkt_seq = read_be<8>(view, 10);
+    const std::uint16_t msg_count = static_cast<std::uint16_t>(read_be<2>(view, 18));
     std::uint64_t block_count = msg_count;
     if (msg_count == 0) {
         ++stats_.hb;
@@ -80,13 +96,13 @@ MoldUdp64Parser::Result MoldUdp64Parser::parse(Bytes payload, bool udp_err) {
 
     std::size_t offset = kHeaderLen;
     for (std::uint64_t i = 0; i < block_count; ++i) {
-        const std::size_t remaining = payload.size() - offset;
-        const std::size_t len = remaining >= 2 ? read_be<2>(payload, offset) : 0;
+        const std::size_t remaining = view.size() - offset;
+        const std::size_t len = remaining >= 2 ? read_be<2>(view, offset) : 0;
         if (remaining >= 2 && (len == 0 || len > kMaxItchLen)) {
             ++stats_.bad_len;
             return result;
         }
-        if (remaining < 2 + len) {  // Also covers a cut-off length field (len = 0).
+        if (remaining < 2 + len) {  // Also covers a cut-off length field or errored trailing beat.
             if (!udp_err) {  // An errored packet is already accounted for by pkt_err.
                 ++stats_.truncated;
             }
@@ -95,7 +111,7 @@ MoldUdp64Parser::Result MoldUdp64Parser::parse(Bytes payload, bool udp_err) {
         if (i < skip) {
             ++stats_.dup_msg;
         } else {
-            result.messages.push_back({pkt_seq + i, payload.subspan(offset + 2, len)});
+            result.messages.push_back({pkt_seq + i, view.subspan(offset + 2, len)});
             ++stats_.msg_out;
             ++stats_.expected_seq;
         }

@@ -76,6 +76,10 @@ Strategy, risk and OUCH (off unless --strategy is given)
   --no-rate-limit          disable the rate check
   --tif C                  OUCH time in force (default 0 = Day; 3 = IOC)
   --clock-ns N             cycle = ITCH timestamp / N, for cooldown and rate (default 8)
+  --cycle-mode             explicit cycle/event mode (uses rx_cycle or beat-cycles pacing)
+  --beat-cycles N          cycles per 64-bit beat in --cycle-mode without rx_cycle (default 8)
+  --hw-exact               enable RTL-exact strategy, risk, and OUCH edge semantics
+  --sat-counters           saturate emitted stat_* counters at 32 bits (UINT32_MAX)
 
 Output
   --trace-jsonl OUT        one line per book update ("-" for stdout)
@@ -95,6 +99,7 @@ struct Options {
     std::vector<std::string> symbols{"AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AMD"};
     std::vector<std::pair<std::string, std::uint16_t>> static_locates;
     std::uint64_t max_msgs = UINT64_MAX;
+    std::uint32_t beat_cycles = 8;
     bool quiet = false;
     Engine::Config engine;
     EthUdpParser::Config eth{.dst_ip = std::nullopt, .dst_port = std::uint16_t{26400}};
@@ -250,6 +255,17 @@ Options parse_options(int argc, char** argv) {
             opt.engine.time_in_force = text[0];
         } else if (flag == "--clock-ns") {
             opt.engine.clock_period_ns = u32();
+        } else if (flag == "--cycle-mode") {
+            opt.engine.time_mode = Engine::TimeMode::ExplicitCycle;
+        } else if (flag == "--beat-cycles") {
+            opt.beat_cycles = u32();
+            if (opt.beat_cycles == 0) {
+                throw UsageError("--beat-cycles: must be nonzero");
+            }
+        } else if (flag == "--hw-exact") {
+            opt.engine.hw_exact = true;
+        } else if (flag == "--sat-counters") {
+            opt.engine.saturating_counters = true;
         } else if (flag == "--trace-jsonl") {
             opt.trace_path = value();
         } else if (flag == "--stats-json") {
@@ -373,13 +389,16 @@ void write_levels(JsonWriter& json, const std::string& prefix, const std::array<
     json.end_array();
 }
 
-void write_event(JsonWriter& json, const Engine::Event& event) {
+void write_event(JsonWriter& json, const Engine::Event& event, bool emit_cycle) {
     const BookCmd& cmd = event.cmd;
     const BookUpdate& update = event.update;
     json.begin_object();
     json.field("kind", std::string_view("book"));
     json.field("seq", update.seq);
     json.field("ts_ns", event.timestamp_ns);
+    if (emit_cycle) {
+        json.field("cycle", event.cycle);
+    }
     json.field("msg_type", std::string_view(&update.msg_type, 1));
     json.field("op", op_name(cmd.op));
     json.field("sym_idx", std::uint64_t{update.sym_idx});
@@ -466,13 +485,19 @@ private:
                 input_error_ = "input ends inside message " + std::to_string(msgs_ + 1);
                 return;
             }
-            on_message(message, msgs_ + 1);
+            std::optional<std::uint64_t> cycle;
+            if (opt_.engine.time_mode == Engine::TimeMode::ExplicitCycle) {
+                wire_cycle_ += ((length + 7) / 8) * std::uint64_t{opt_.beat_cycles};
+                cycle = wire_cycle_;
+            }
+            on_message(message, msgs_ + 1, cycle);
         }
     }
 
     void run_frames() {
         std::uint64_t line_number = 0;
         std::vector<std::uint8_t> frame;
+        std::vector<std::uint8_t> beat_err;
         while (msgs_ < opt_.max_msgs) {
             const auto line = source_.line();
             if (!line) {
@@ -483,6 +508,10 @@ private:
                 continue;
             }
             bool rx_err = false;
+            bool has_beat_err = false;
+            bool req_ready = true;
+            std::optional<std::uint64_t> rx_cycle;
+            beat_err.clear();
             try {
                 const auto hex = json_member(*line, "hex");
                 if (!hex) {
@@ -491,10 +520,68 @@ private:
                 decode_hex(*hex, frame);
                 const auto err = json_member(*line, "err");
                 rx_err = err && *err != "0" && *err != "false" && *err != "null";
+                const std::size_t n_beats = (frame.size() + 7) / 8;
+                if (const auto arr = json_member(*line, "beat_err"); arr && *arr != "null") {
+                    has_beat_err = true;
+                    parse_beat_err_array(*arr, beat_err);
+                } else if (const auto idx = json_member(*line, "err_beat"); idx && *idx != "null") {
+                    has_beat_err = true;
+                    const std::size_t err_idx = parse_number<std::size_t>("err_beat", *idx);
+                    beat_err.assign(std::max(n_beats, err_idx + 1), 0);
+                    beat_err[err_idx] = 1;
+                }
+                if (const auto cyc = json_member(*line, "rx_cycle"); cyc && *cyc != "null") {
+                    rx_cycle = parse_number<std::uint64_t>("rx_cycle", *cyc);
+                }
+                if (const auto rr = json_member(*line, "req_ready"); rr && *rr != "null") {
+                    req_ready = *rr != "0" && *rr != "false";
+                }
             } catch (const std::runtime_error& error) {
                 throw std::runtime_error("line " + std::to_string(line_number) + ": " + error.what());
             }
-            on_frame(frame, rx_err);
+            std::optional<std::uint64_t> frame_cycle;
+            if (opt_.engine.time_mode == Engine::TimeMode::ExplicitCycle) {
+                if (rx_cycle) {
+                    wire_cycle_ = std::max(wire_cycle_, *rx_cycle);
+                    frame_cycle = *rx_cycle;
+                } else {
+                    wire_cycle_ += ((frame.size() + 7) / 8) * std::uint64_t{opt_.beat_cycles};
+                    frame_cycle = wire_cycle_;
+                }
+            }
+            on_frame(frame, rx_err, has_beat_err ? &beat_err : nullptr, frame_cycle, req_ready);
+        }
+    }
+
+    static void parse_beat_err_array(std::string_view text, std::vector<std::uint8_t>& out) {
+        if (text.size() < 2 || text.front() != '[' || text.back() != ']') {
+            throw std::runtime_error("\"beat_err\" must be a JSON array");
+        }
+        std::string_view body = text.substr(1, text.size() - 2);
+        const auto trim = [](std::string_view sv) {
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+            while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+            return sv;
+        };
+        body = trim(body);
+        if (body.empty()) {
+            return;
+        }
+        while (true) {
+            const std::size_t comma = body.find(',');
+            const std::string_view elem = trim(body.substr(0, comma));
+            if (elem == "0" || elem == "false") {
+                out.push_back(0);
+            } else if (elem == "1" || elem == "true") {
+                out.push_back(1);
+            } else {
+                const auto val = parse_number<std::uint32_t>("beat_err", elem);
+                out.push_back(val != 0 ? 1 : 0);
+            }
+            if (comma == std::string_view::npos) {
+                return;
+            }
+            body.remove_prefix(comma + 1);
         }
     }
 
@@ -512,31 +599,39 @@ private:
         }
     }
 
-    void on_frame(Bytes frame, bool rx_err) {
-        const auto payload = eth_.parse(frame, rx_err);
+    void on_frame(Bytes frame, bool rx_err, const std::vector<std::uint8_t>* beat_err,
+                  std::optional<std::uint64_t> cycle, bool req_ready) {
+        const auto payload = beat_err ? eth_.parse_beats(frame, *beat_err) : eth_.parse(frame, rx_err);
         if (!payload) {
+            engine_.flush_gap_request(req_ready);
             return;
         }
-        const auto result = mold_.parse(payload->data, payload->err);
-        if (result.request && trace_) {
-            json_.clear();
-            write_gap_request(json_, *result.request);
-            trace_->write_line(json_.str());
+        const auto result = beat_err ? mold_.parse_beats(payload->data, payload->beat_err)
+                                     : mold_.parse(payload->data, payload->err);
+        if (result.request) {
+            const bool accepted = engine_.on_gap_request(req_ready);
+            if (accepted && trace_) {
+                json_.clear();
+                write_gap_request(json_, *result.request);
+                trace_->write_line(json_.str());
+            }
+        } else {
+            engine_.flush_gap_request(req_ready);
         }
         for (const RawMsg& message : result.messages) {
             if (msgs_ == opt_.max_msgs) {
                 return;
             }
-            on_message(message.data, message.seq);
+            on_message(message.data, message.seq, cycle);
         }
     }
 
-    void on_message(Bytes raw, std::uint64_t seq) {
+    void on_message(Bytes raw, std::uint64_t seq, std::optional<std::uint64_t> cycle) {
         ++msgs_;
-        const auto event = engine_.on_message(raw, seq);
+        const auto event = cycle ? engine_.on_message_at(raw, seq, *cycle) : engine_.on_message(raw, seq);
         if (event && trace_) {
             json_.clear();
-            write_event(json_, *event);
+            write_event(json_, *event, opt_.engine.time_mode == Engine::TimeMode::ExplicitCycle);
             trace_->write_line(json_.str());
         }
     }
@@ -549,6 +644,7 @@ private:
     std::unique_ptr<OutputFile> trace_;
     JsonWriter json_;
     std::uint64_t msgs_ = 0;
+    std::uint64_t wire_cycle_ = 0;
     bool frames_ = false;
     double elapsed_s_ = 0;
     std::string input_error_;
@@ -556,9 +652,12 @@ private:
 
 std::string Replay::stats_json() const {
     JsonWriter json;
+    const auto clamp_stat = [&](std::string_view key, std::uint64_t value) {
+        return key.starts_with("stat_") ? engine_.clamp_counter(value) : value;
+    };
     const auto section = [&](std::string_view name, const auto& stats) {
         json.begin_object(name);
-        stats.visit([&](std::string_view key, std::uint64_t value) { json.field(key, value); });
+        stats.visit([&](std::string_view key, std::uint64_t value) { json.field(key, clamp_stat(key, value)); });
         json.end_object();
     };
 
@@ -581,12 +680,16 @@ std::string Replay::stats_json() const {
 
     if (frames_) {
         section("eth", eth_.stats());
-        section("mold", mold_.stats());
+        json.begin_object("mold");
+        mold_.stats().visit(
+            [&](std::string_view key, std::uint64_t value) { json.field(key, clamp_stat(key, value)); });
+        json.field("stat_req_drop_cnt", engine_.req_drop_cnt());
+        json.end_object();
     }
     section("decoder", engine_.decoder.stats());
     json.begin_object("messages_by_type");
     for (const char type : kItchTypes) {
-        json.field(std::string_view(&type, 1), engine_.decoder.type_count(type));
+        json.field(std::string_view(&type, 1), engine_.clamp_counter(engine_.decoder.type_count(type)));
     }
     json.end_object();
     section("filter", engine_.filter.stats());
