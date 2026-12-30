@@ -129,7 +129,8 @@ public:
     void set_kill_switch(bool on);
     // cfg_kill_clear. Ignored while the external switch is still on.
     void clear_kill();
-    void set_rate_config(bool rate_en, std::uint8_t max_orders_per_win, std::uint32_t rate_window_cycles);
+    void set_rate_config(bool rate_en, std::uint8_t max_orders_per_win, std::uint32_t rate_window_cycles,
+                         std::optional<std::uint64_t> cycle = std::nullopt);
 
     bool kill_latched() const { return kill_latched_; }
     std::int64_t position(std::size_t sym_idx) const { return position_[sym_idx]; }
@@ -137,6 +138,8 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
+    void replay_rate_edges_before(std::uint64_t cycle);
+
     Config config_;
     bool kill_switch_ = false;
     bool kill_latched_ = false;

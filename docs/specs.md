@@ -7,13 +7,13 @@ All packet and message layouts in `tickforge` were read directly from the offici
 | TotalView-ITCH 5.0 | <https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHspecification.pdf> | 36 pages, 1,200,722 bytes, HTTP `Last-Modified: 2026-09-21`; latest Appendix A entry: April 28, 2023 |
 | MoldUDP64 V1.00 | <https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/moldudp64.pdf> | 6 pages, 86,837 bytes, HTTP `Last-Modified: 2026-09-21`; latest revision entry: `8/2/24` |
 | OUCH 5.0 | <https://www.nasdaqtrader.com/content/technicalsupport/specifications/TradingProducts/ouch5.0.pdf> | 26 pages, 430,754 bytes, "Updated October, 2025", HTTP `Last-Modified: 2026-10-23` |
-| OUCH 4.2 (checked for comparison; not used) | <https://www.nasdaqtrader.com/content/technicalsupport/specifications/TradingProducts/OUCH4.2.pdf> | 18 pages, 261,630 bytes, "Updated October, 2025", HTTP `Last-Modified: 2026-12-14` |
+| OUCH 4.2 (checked for comparison; not used) | <https://www.nasdaqtrader.com/content/technicalsupport/specifications/TradingProducts/OUCH4.2.pdf> | 18 pages, 261,630 bytes, "Updated October, 2025", HTTP `Last-Modified: 2026-09-21` |
 
 ## Public Sample ITCH Data Availability & Terms
 
 - Directory checked on 2026-12-29: <https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/> (HTTP 200).
 - All full ITCH 5.0 sample files are larger than 2 GB:
-  - Smallest: `12302019.NASDAQ_ITCH50.gz` (3,524,013,057 bytes, with `.md5sum`)
+  - Smallest: `12302019.NASDAQ_ITCH50.gz` (3,524,013,057 bytes; remote `.md5sum` returned HTTP 404 when downloaded on 2026-12-29)
   - Next smallest: `07302019.NASDAQ_ITCH50.gz` (3,662,140,094 bytes, with `.md5sum`)
   - Latest: `S061226-v50.txt.gz` (17,894,268,560 bytes)
 - No `LICENSE` or terms-of-use file exists in the directory. Nasdaq market data is proprietary; downloaded files live strictly in gitignored `data/` and must never be committed or redistributed. All tests must also pass using the synthetic generator without downloaded market data.

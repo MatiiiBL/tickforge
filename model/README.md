@@ -41,7 +41,10 @@ cmp golden.jsonl bounded.jsonl
 - `--sat-counters` clamps emitted `stat_*` counters to 32 bits (`UINT32_MAX`).
 - Frame JSONL accepts optional `"beat_err": [0, 1, ...]` or `"err_beat": k` for per-64-bit-beat
   transport error injection via `EthUdpParser::parse_beats` / `MoldUdp64Parser::parse_beats`, plus
-  optional `"rx_cycle"` and `"req_ready"`.
+  optional `"rx_cycle"` and `"req_ready"` (`"req_ready"` is held for the frame; `1` drains the
+  1-entry gap-request register immediately after accepting a gap request, `0` leaves it pending).
+  Contradictory `"err": 1` with clean `"beat_err"`, specifying both `"beat_err"` and `"err_beat"`,
+  and out-of-range `"err_beat"` / oversized `"beat_err"` are rejected with a line number.
 - Input is length-prefixed ITCH (plain, gzip, or `-` for stdin) or frame JSONL. The format is detected.
 - `MODE.manifest.json` lists the options (`model_args`) and expected counters for each generated file.
 - `--help` lists everything else.

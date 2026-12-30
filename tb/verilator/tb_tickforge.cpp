@@ -392,9 +392,14 @@ int main(int argc, char** argv) {
     std::vector<FrameItem> frames;
 
     auto process_frame_model = [&](const FrameItem& fi) {
-        auto udp = eth_m.parse(fi.bytes, fi.err);
+        std::vector<uint8_t> beat_err;
+        if (fi.err && !fi.bytes.empty()) {
+            beat_err.assign((fi.bytes.size() + 7) / 8, 0);
+            beat_err.back() = 1;
+        }
+        auto udp = fi.err ? eth_m.parse_beats(fi.bytes, beat_err) : eth_m.parse_beats(fi.bytes, {});
         if (!udp) return;
-        auto mres = mold_m.parse(udp->data, udp->err);
+        auto mres = mold_m.parse_beats(udp->data, udp->beat_err);
         if (mres.request) exp_reqs.push_back(*mres.request);
         for (const auto& raw : mres.messages) {
             auto im = dec_m.decode(raw.data, raw.seq);
@@ -451,6 +456,10 @@ int main(int argc, char** argv) {
             if (max_msgs && msgs_read >= max_msgs) break;
         }
         flush_batch();
+    }
+    if (frames.empty()) {
+        std::cerr << "Error: no input frames parsed\n";
+        return 2;
     }
 
     // Configure DUT

@@ -9,7 +9,7 @@ Protocol references: [docs/specs.md](specs.md).
 ## 1. Goals & Honesty Policy
 
 - **Target FPGA**: Lattice ECP5 `LFE5U-85F-6BG381C` (speed grade 6, ~84,000 LUT4s, 208 x 18 Kb sysMEM EBRs = 3,744 Kb, 156 multipliers; used on open-source boards such as ULX3S). No physical board is attached; timing and area are from `yosys` + `nextpnr-ecp5`.
-- **Vendor Portability**: All memories, FIFOs, and clock/reset primitives live behind wrapper modules in `rtl/common/` (`tf_ram_sdp.sv`, `tf_ram_tdp.sv`, `tf_fifo_sync.sv`). Core logic uses synthesizable SystemVerilog-2012 compatible with Verilator 5, Yosys, SymbiYosys, and Xilinx Vivado.
+- **Vendor Portability**: All memories, FIFOs, and clock/reset primitives live behind wrapper modules in `rtl/common/` (`tf_ram_sdp.sv`, `tf_ram_tdp.sv`, `tf_fifo_sync.sv`). Core logic uses synthesizable SystemVerilog-2012 tested with Verilator 5, Yosys, and SymbiYosys, and structured for future Xilinx Vivado porting (Vivado synthesis has not been run).
 - **Goals (to be measured, not assumed)**:
   1. **Latency**: `< 1 us` from the last byte of an ITCH message entering `tickforge_top` (`rx_*`) to the order exiting `tickforge_top` (`tx_*`). Reported both as `last_in -> first_out` and `last_in -> last_out`, computed as `simulated_cycles * pnr_clock_period_ns`, always labeled **"simulated, not measured on hardware"**.
   2. **Throughput**: Zero messages lost at **1 Gbit/s** line rate (125 MB/s raw wire rate).
@@ -44,7 +44,7 @@ flowchart LR
 ### 3.1 Clock & Reset
 - **Single synchronous core clock**: `clk`.
   - Target frequency: **125 MHz** (`8.0 ns` period; 1 byte/cycle @ 1 Gbit/s).
-  - Minimum acceptable frequency for 1 Gbit/s worst-case `'D'` throughput: `168 ns / worst_case_cycles` (at 12 cycles/msg worst-case, **71.4 MHz**; even at 80 MHz, 12 cycles = 150 ns < 168 ns).
+  - Minimum acceptable frequency for 1 Gbit/s worst-case `'D'` throughput: `168 ns / worst_case_cycles` (at the measured `10`-cycle `'D'` interval, **`59.52 MHz`**; budget below assumed 12 cycles -> 71.4 MHz).
   - Note: actual achieved `fmax` will be reported from `nextpnr-ecp5`. If `fmax < 125 MHz`, we will explicitly check whether both `< 1 us` and 1 Gbit/s line rate still hold at the achieved `fmax` and report honestly if not.
 - **Reset**: Synchronous active-high reset `rst` on all flip-flops (matches ECP5 and Xilinx best practice; keeps SymbiYosys formal proofs simple). Memories do not require bulk reset except valid-bit clearing or an internal init FSM (`init_done` output!).
   - **Init FSM**: `tf_order_book` runs an explicit synchronous clear sweep over `ORDER_TABLE_SETS` (2,048 cycles = 16.4 us @ 125 MHz) and `LEVEL_ROWS * 2 * NUM_SYMBOLS` (64 cycles) after `rst` deasserts, asserting `init_done = 1`. While `!init_done`, `cmd_ready = 0` so no order can ever hit uninitialized EBR state (essential for real hardware AND Verilator `--x-assign unique` / X-safety!).
@@ -71,7 +71,7 @@ tkeep bit:           tkeep[7] tkeep[6] tkeep[5] tkeep[4] tkeep[3] tkeep[2] tkeep
 `tickforge_top` maintains a free-running 32-bit cycle counter `cycle_cnt` (`0` on reset, +1 per `clk`).
 - At `rx_valid && rx_ready` of the beat carrying the **last byte** of an ITCH message, the arrival cycle is captured as `rx_ts_cycles[31:0]`.
   - Specifically: `tf_moldudp64_parser` captures `cycle_cnt` on the beat delivering the last byte of each ITCH message (accurate to the exact wire beat arriving from `rx_fifo`; for end-to-end measurement from `tickforge_top.rx_*`, `tf_fifo_sync` stores an optional 32b entry timestamp or the top-level wrapper/testbench computes `tx_cycle - rx_last_byte_cycle` using `msg_seq`!).
-  - To guarantee exact end-to-end top-level latency **without** FIFO masking delay: `rx_tuser` on `rx_fifo` carries `rx_in_ts[31:0]` captured **before** the RX FIFO at `tickforge_top.rx_valid && rx_tready`!Wait: `rx_in_ts` goes into the FIFO payload? `512 x (64 + 8 + 1 + 1 + 32) = 106 bits` -> **3 EBRs** (`512x36 * 3 = 108 bits`)! Even better: only `rx_tlast`? No, a packet can hold multiple ITCH messages whose last bytes arrive on different beats, so storing `rx_in_ts[31:0]` per beat in the RX FIFO costs only 1 extra EBR (3 vs 2!) and gives **exact beat-level arrival timestamping** through the entire pipeline!
+  - To guarantee exact end-to-end top-level latency **without** FIFO masking delay, `rx_fifo` stores `rx_in_ts[31:0]` alongside every beat captured at `tickforge_top.rx_valid && rx_tready` (since a packet can hold multiple ITCH messages whose last bytes arrive on different beats). Payload width is `64 + 8 + 1 + 1 + 32 = 106` bits, fitting in `3` `512 x 36` EBRs (`108` bits).
   - Exact latency reported per emitted order:
     - `lat_first_beat = tx_first_beat_cycle - ord_rx_ts_cycles`
     - `lat_last_beat  = tx_last_beat_cycle  - ord_rx_ts_cycles`
@@ -220,13 +220,13 @@ Maintains order state and **Top 5 price levels per side for 8 symbols** (`A`/`F`
 - Layout per entry (80 bits, packed inside `3 x 36b = 108b` EBR slice per bank):
   - `[79:64]` `order_cnt` (16 b; entry valid iff `order_cnt != 0`)
   - `[63:32]` `price` (32 b)
-  - `[31:0]` `shares` (32 b, saturating? Actually widened check: if `shares + add_qty` would overflow 32b, flag `stat_qty_overflow_cnt` and saturate at `32'hFFFF_FFFF`).
+  - `[31:0]` `shares` (32 b; widened addition check saturates at `32'hFFFF_FFFF` and increments `stat_qty_overflow_cnt` on overflow).
 - Bank mapping: `bank = rank[3:0]`, `row = {sym_idx, side, rank[5:4]}` (64 rows total per bank; EBR depth 64 uses `512x36` slices on ECP5!).
 - **Overflow policy (when 64 levels already occupied and a new distinct price arrives)**:
-  - If new price is **worse** than rank 63: keep Top-64 intact, do NOT evict any better level, increment `stat_level_overflow_cnt`, latch `flag_level_overflow = 1`. (Note: order table tracks `level_dropped`? Even simpler: keep a 1-bit `in_levels` flag in the **reserved bits `[138]`** of the 144-bit order table entry!! That way, when an untracked deep order is later deleted/executed/replaced, it does **NOT** trigger a spurious `level_miss` — and the C++20 hardware-exact model mirrors the exact same `in_levels` bit!)
+  - If new price is **worse** than rank 63: keep Top-64 intact, do NOT evict any better level, increment `stat_level_overflow_cnt`, and latch `flag_level_overflow = 1`. Each order table entry stores a 1-bit `in_levels` flag in reserved bit `[138]` of the 144-bit word, so deleting/executing an untracked deep order does **not** trigger a spurious `level_miss` (mirrored identically in the C++20 bounded model).
   - If new price is **better** than rank 63: shift ranks down, evict rank 63 cleanly, increment `stat_level_evict_cnt`, latch `flag_level_overflow = 1`, mark `book_degraded = 1` (since a subsequent delete of an order at the evicted rank 63 price won't find its level; we count that in `stat_level_miss_cnt` without corrupting any active level!).
 - **Top-5 Mirror (Registers)**: Ranks `0..4` per `(sym_idx, side)` are mirrored in registers (`8 x 2 x 5 x 80b = 6,400 FFs`) and updated immediately whenever rank `0..4` changes.
-- **Output stream**: `bk_valid`, `bk_ready`, `bk_upd` (`tf_book_update_t`), emitted once per processed command (after Top-5 is updated; wait: on `'U'`, emits once after both old delete and new add complete, so Strategy never sees a transient half-replaced empty book!):
+- **Output stream**: `bk_valid`, `bk_ready`, `bk_upd` (`tf_book_update_t`), emitted once per processed command after Top-5 is updated (for `'U'`, once after both the old delete and new add complete so Strategy never sees a transient half-replaced book):
   - `sym_idx [2:0]`, `stock_symbol [63:0]`, `sym_halted [0:0]`
   - `seq [63:0]`, `rx_ts [31:0]`, `msg_type [7:0]`
   - `bbo_changed [0:0]`, `top5_changed [0:0]`, `book_degraded [0:0]`, `init_done` (port)
@@ -266,7 +266,7 @@ Parameters: `NUM_SYMBOLS = 8`, `RATE_SLOTS = 16` (timestamps stored for exact sl
   - `cfg_kill_clear` (clears latched kill ONLY when `!cfg_kill_switch`)
   - `cfg_max_order_qty[31:0]`
   - `cfg_max_pos[31:0]` (symmetric per-symbol `[-cfg_max_pos, +cfg_max_pos]`, signed conservative exposure)
-  - `cfg_price_min[7:0][31:0]`, `cfg_price_max[7:0][31:0]` (per-symbol price band; also enforces `0 < price <= 32'd2_000_000_000`)
+  - `cfg_price_min[7:0][31:0]`, `cfg_price_max[7:0][31:0]` (per-symbol price band; also enforces `0 < price <= 32'd1_999_999_900`)
   - `cfg_max_orders_per_win[$clog2(RATE_SLOTS+1)-1:0]` (0..`RATE_SLOTS`; `0` blocks all orders)
   - `cfg_rate_window_cycles[31:0]` (sliding window length in clock cycles, must be `< 2^31`; if `cfg_rate_en == 1 && cfg_rate_window_cycles == 0`, fails closed by rejecting all orders)
   - `cfg_rate_en`
@@ -314,7 +314,7 @@ Top-level integration wrapper connecting all modules above:
 | `tf_risk_check` rate window | `16 x 33 b` | 528 | 0 | Registers |
 | **Total Estimated** | | **1,323,424** | **115 / 208 (55.3%)** | Generous headroom for P&R routing & timing |
 
-*Note: Actual Yosys/nextpnr LUT4, FF, EBR, and DSP numbers will replace these estimates at M4.*
+*Note: Measured full-chip ECP5 `tickforge_top` results (`31,238` `TRELLIS_COMB`, `26,186` `TRELLIS_FF`, `115 / 208` `DP16KD`, `4` `MULT18X18D`, `53.15 MHz` OOC) are reported in [README.md](../README.md) and [results/ecp5_tickforge_top_summary.txt](../results/ecp5_tickforge_top_summary.txt).*
 
 ---
 
@@ -336,17 +336,11 @@ Measured from the cycle `rx_valid && rx_ready` accepts the beat containing the *
 | **Total (`last_in -> first_out`)** | **17 cycles** | **28 cycles** | |
 | **Total (`last_in -> last_out`)** | **22 cycles** | **33 cycles** | |
 
-### Target Check Against `< 1 us` Goal (Budgeted, Pre-Simulation)
-- At **125 MHz** (`8.0 ns`): `22..33 cycles` = **176–264 ns** (3.8x–5.7x margin under 1 us).
-- At **100 MHz** (`10.0 ns`): `22..33 cycles` = **220–330 ns** (3.0x–4.5x margin under 1 us).
-- At **62.5 MHz** (`16.0 ns`): `22..33 cycles` = **352–528 ns** (1.9x–2.8x margin under 1 us).
-
-### Target Check Against 1 Gbit/s Line Rate (Budgeted, Pre-Simulation)
-- Worst-case `'D'` message spacing = **168 ns** (21 B @ 125 MB/s).
-- Worst-case `tf_order_book` initiation interval (II): **~12 cycles** (no burst stall!).
-  - At **100 MHz**: `12 cycles = 120 ns < 168 ns` (1.4x margin).
-  - At **80 MHz**: `12 cycles = 150 ns < 168 ns` (1.1x margin).
-  - At **62.5 MHz**: `12 cycles = 192 ns > 168 ns` -> would overflow on sustained back-to-back deep `'D'` messages unless II <= 10 cycles! (We will measure exact II in simulation and report honestly!)
+### Measured Results Summary (Simulated, Not Measured on Hardware)
+- **Latency (`m2.frames.jsonl`, uncongested, `max_fifo=1`, 683 orders)**:
+  - `last_in -> first_out`: `23 / 32 / 35 / 35` cycles at 8 cyc/beat (`23 / 27 / 30 / 31` at 3.4016 cyc/beat = true 1 Gbit/s @ `53.15 MHz`)
+  - `last_in -> last_out`: `28 / 37 / 40 / 40` cycles at 8 cyc/beat (`28 / 32 / 35 / 36` at 3.4016 cyc/beat = `677 ns` max observed @ `53.15 MHz`)
+- **Throughput (`'D'` worst-case initiation interval)**: measured **10 cycles** (`188.2 ns` @ `53.15 MHz > 168 ns`), so sustained zero-loss worst-case `'D'` at 1 Gbit/s requires **`>= 59.52 MHz`**. See [README.md](../README.md) for full caveats and burst bounds.
 
 ---
 
@@ -369,7 +363,7 @@ tickforge/
 ├── model/                       # WP A: C++20 reference model (CMake + CLI + tests)
 ├── scripts/                     # download_itch.sh, gen_synthetic.py, run_all.sh
 ├── tb/                          # WP E: cocotb + Verilator tests & formal/ (.sby)
-├── synth/                       # WP F: Yosys + nextpnr-ecp5 scripts + constraints
+├── synth/                       # Yosys + nextpnr-ecp5 scripts (out-of-context; no pin constraints yet)
 ├── dashboard/                   # WP F: session replay dashboard
 └── .github/workflows/ci.yml     # Lint, C++ tests, Verilator/cocotb, formal
 ```

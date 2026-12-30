@@ -34,7 +34,7 @@ public:
         bool drop_on_gap = false;
     };
 
-    // stat_req_drop_cnt is absent: the model's request sink is always ready.
+    // stat_req_drop_cnt is tracked at the Engine/CLI level via Engine::on_gap_request().
     struct Stats {
         std::uint64_t pkt = 0;
         std::uint64_t msg_out = 0;

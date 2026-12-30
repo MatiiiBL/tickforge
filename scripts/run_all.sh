@@ -116,7 +116,8 @@ echo "--- M2: 8 symbols synthetic ---"
 
 if [[ -n "$REAL_ITCH" ]]; then
     echo "--- M2: real NASDAQ ITCH slice (first 1,000,000 msgs) ---"
-    gzip -dc "$REAL_ITCH" | "$ROOT/build/veril_top/tb_m1" --itch - --max-msgs 1000000 \
+    # tb_m1 stops reading after --max-msgs, sending SIGPIPE (141) to gzip.
+    { gzip -dc "$REAL_ITCH" || [[ $? -eq 141 ]]; } | "$ROOT/build/veril_top/tb_m1" --itch - --max-msgs 1000000 \
         --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,FB,TSLA,AMD --line-rate
 fi
 
@@ -132,6 +133,20 @@ echo "--- M3: full pipeline hostile (all counters & gap requests checked) ---"
     --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD --strategy \
     --imb-num 1 --imb-den 2 --min-depth 10000 --max-spread 1000 --order-qty 100 \
     --max-pos 300 --price-max 5000000 --max-orders-per-win 2 --rate-window 125000
+
+echo "--- Beat-level error parity (tf_eth_udp_parser + tf_moldudp64_parser) ---"
+mkdir -p "$ROOT/build/veril_beat_parity"
+nice -n 10 verilator --cc -j 4 -Wall --sv -Wno-UNUSEDPARAM --Mdir "$ROOT/build/veril_beat_parity" \
+    "$PKG" "$ROOT/rtl/net/tf_eth_udp_parser.sv" "$ROOT/rtl/net/tf_moldudp64_parser.sv" \
+    "$ROOT/tb/verilator/tb_beat_parity.sv" --top-module tb_beat_parity
+make -C "$ROOT/build/veril_beat_parity" -f Vtb_beat_parity.mk -j 4 -s
+c++ -std=c++20 -O2 "${VL_LDFLAGS[@]}" \
+    -I"$ROOT/model/include" -I"$ROOT/build/veril_beat_parity" -I"$VINC" -I"$VINC/vltstd" \
+    "$ROOT/tb/verilator/tb_beat_parity.cpp" \
+    "$ROOT/build/veril_beat_parity/Vtb_beat_parity__ALL.a" \
+    "$ROOT/build/veril_beat_parity/verilated.o" "$ROOT/build/veril_beat_parity/verilated_threads.o" \
+    "$ROOT/model/build/libtickforge.a" -pthread -o "$ROOT/build/veril_beat_parity/tb_beat_parity"
+"$ROOT/build/veril_beat_parity/tb_beat_parity"
 
 echo "=== [4/5] cocotb tests ==="
 "$ROOT/.venv/bin/python" "$ROOT/tb/cocotb/run_cocotb.py" --suite all

@@ -12,6 +12,10 @@ option(TICKFORGE_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSani
 
 add_library(tickforge_warnings INTERFACE)
 target_compile_options(tickforge_warnings INTERFACE -Wall -Wextra -Wpedantic -Werror)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # GCC 16 reports a false-positive -Wstringop-overflow in test_eth.cpp at -O2/-O3.
+  target_compile_options(tickforge_warnings INTERFACE -Wno-error=stringop-overflow)
+endif()
 if(TICKFORGE_SANITIZE)
   target_compile_options(tickforge_warnings INTERFACE
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)

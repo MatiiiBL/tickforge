@@ -3,8 +3,11 @@ data/
 *.gz
 *.itch
 *.ITCH50
+*ITCH50
+*-v50.txt
 *.pcap
 *.pcapng
+*.jsonl
 *.md5sum
 *.done
 
@@ -44,3 +47,7 @@ dashboard/dist/
 # OS / editors
 .DS_Store
 *.swp
+.env
+.idea/
+.vscode/
+Thumbs.db

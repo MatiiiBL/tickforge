@@ -1,6 +1,6 @@
 # Simulated timing & utilization — not measured on physical hardware
 Target: Lattice ECP5 LFE5U-85F-6BG381C (speed 6, CABGA381, out-of-context)
-Command: yosys synth_ecp5 -top tickforge_top; nextpnr-ecp5 --85k --package CABGA381 --speed 6 --out-of-context --freq 75 --seed 1 --router router1 --timing-allow-fail
+Command: synth/run_synth.sh tickforge_top --ooc --seed 1 --freq 75 (nextpnr-ecp5 --85k --package CABGA381 --speed 6 --out-of-context --freq 75 --seed 1 --router router1 --timing-allow-fail)
 Tools: Yosys 0.72+148, nextpnr-ecp5 0.11.1-254-ga746d13b, Verilator 5.055, SBY v0.72 (bitwuzla)
 
 fmax[clk]: 53.15 MHz (period 18.82 ns, constraint 75.00 MHz)

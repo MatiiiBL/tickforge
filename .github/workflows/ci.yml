@@ -8,6 +8,7 @@ on:
 jobs:
   model-and-rtl:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -25,11 +26,5 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install cocotb==2.1.0 pytest==9.2.0
 
-      - name: Build and test C++20 reference model
-        run: |
-          cmake -S model -B model/build -G Ninja
-          cmake --build model/build
-          ctest --test-dir model/build -j 2 --output-on-failure
-
-      - name: Run full lint, Yosys check, Verilator diff, cocotb, and formal suite
+      - name: Run full model, lint, Yosys check, Verilator diff, cocotb, and formal suite
         run: scripts/run_all.sh

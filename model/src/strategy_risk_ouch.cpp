@@ -100,7 +100,60 @@ void RiskCheck::clear_kill() {
     }
 }
 
-void RiskCheck::set_rate_config(bool rate_en, std::uint8_t max_orders_per_win, std::uint32_t rate_window_cycles) {
+void RiskCheck::replay_rate_edges_before(std::uint64_t cycle) {
+    if (config_.rate_window_cycles == 0) {
+        rate_head_ = 0;
+        rate_tail_ = 0;
+        rate_count_ = 0;
+        return;
+    }
+    if (!has_rate_cycle_ || rate_count_ == 0) {
+        return;
+    }
+    const auto now = static_cast<std::uint32_t>(cycle);
+    std::uint64_t advance = 0;
+    if (cycle > last_rate_cycle64_) {
+        advance = cycle - last_rate_cycle64_;
+    } else if (cycle == last_rate_cycle64_) {
+        return;
+    } else {
+        // Handle 32-bit wrapped callers that reset the upper 32 bits to 0.
+        advance = static_cast<std::uint32_t>(now - last_rate_cycle_);
+        if (advance == 0) {
+            return;
+        }
+    }
+    // Any entry older than window + kRateSlots cycles has definitely been popped in RTL,
+    // including across idle gaps exceeding 2^32 cycles.
+    if (advance >= std::uint64_t{config_.rate_window_cycles} + kRateSlots) {
+        rate_head_ = 0;
+        rate_tail_ = 0;
+        rate_count_ = 0;
+        return;
+    }
+    const std::uint64_t gap_edges = advance - 1;
+    const std::uint64_t steps = std::min<std::uint64_t>(gap_edges, kRateSlots);
+    // Replay only edges strictly between last_rate_cycle64_ and `cycle` so no edge runs twice.
+    for (std::uint64_t rem = steps; rem > 0 && rate_count_ > 0; --rem) {
+        const std::uint32_t edge = static_cast<std::uint32_t>(now - static_cast<std::uint32_t>(rem));
+        if (static_cast<std::uint32_t>(edge - rate_ring_[rate_head_]) >= config_.rate_window_cycles) {
+            rate_head_ = (rate_head_ + 1) % kRateSlots;
+            --rate_count_;
+        }
+    }
+}
+
+void RiskCheck::set_rate_config(bool rate_en, std::uint8_t max_orders_per_win, std::uint32_t rate_window_cycles,
+                                std::optional<std::uint64_t> cycle) {
+    if (config_.hw_exact && cycle) {
+        replay_rate_edges_before(*cycle);
+        if (!has_rate_cycle_ || *cycle > last_rate_cycle64_) {
+            if (has_rate_cycle_ && *cycle > 0) {
+                last_rate_cycle64_ = *cycle - 1;
+                last_rate_cycle_ = static_cast<std::uint32_t>(*cycle - 1);
+            }
+        }
+    }
     config_.rate_en = rate_en;
     config_.max_orders_per_win = max_orders_per_win;
     config_.rate_window_cycles = rate_window_cycles;
@@ -137,26 +190,8 @@ std::uint8_t RiskCheck::check(const OrderReq& req, std::uint64_t cycle) {
     if (config_.hw_exact) {
         const auto now = static_cast<std::uint32_t>(cycle);
         const bool win_nonzero = config_.rate_window_cycles != 0;
-        if (!win_nonzero) {
-            rate_head_ = 0;
-            rate_tail_ = 0;
-            rate_count_ = 0;
-        } else if (has_rate_cycle_) {
-            const std::uint64_t advance =
-                (cycle >= last_rate_cycle64_)
-                    ? (cycle - last_rate_cycle64_)
-                    : std::uint64_t{static_cast<std::uint32_t>(now - last_rate_cycle_)};
-            const std::uint64_t steps = std::min<std::uint64_t>(advance, kRateSlots);
-            // Replay up to kRateSlots clock edges strictly before `now` so FIFO-head expiry matches
-            // tf_risk_check's one-pop-per-cycle rule across arbitrary event gaps.
-            for (std::uint64_t rem = steps; rem > 0 && rate_count_ > 0; --rem) {
-                const std::uint32_t edge = static_cast<std::uint32_t>(now - static_cast<std::uint32_t>(rem));
-                if (static_cast<std::uint32_t>(edge - rate_ring_[rate_head_]) >= config_.rate_window_cycles) {
-                    rate_head_ = (rate_head_ + 1) % kRateSlots;
-                    --rate_count_;
-                }
-            }
-        }
+        const bool same_cycle = has_rate_cycle_ && (cycle == last_rate_cycle64_);
+        replay_rate_edges_before(cycle);
         const bool oldest_expired =
             win_nonzero && rate_count_ != 0 &&
             static_cast<std::uint32_t>(now - rate_ring_[rate_head_]) >= config_.rate_window_cycles;
@@ -170,7 +205,7 @@ std::uint8_t RiskCheck::check(const OrderReq& req, std::uint64_t cycle) {
         last_rate_cycle64_ = cycle;
 
         if (reason != 0) {
-            if (win_nonzero && oldest_expired) {
+            if (!same_cycle && win_nonzero && oldest_expired) {
                 rate_head_ = (rate_head_ + 1) % kRateSlots;
                 --rate_count_;
             }
@@ -181,7 +216,7 @@ std::uint8_t RiskCheck::check(const OrderReq& req, std::uint64_t cycle) {
         position_[req.sym_idx] = next_pos;
         if (win_nonzero) {
             const bool rate_overwrite = !oldest_expired && rate_count_ == kRateSlots;
-            if (oldest_expired || rate_overwrite) {
+            if ((!same_cycle && oldest_expired) || rate_overwrite) {
                 rate_head_ = (rate_head_ + 1) % kRateSlots;
                 --rate_count_;
             }

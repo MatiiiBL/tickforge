@@ -51,9 +51,9 @@ public:
 
     explicit EthUdpParser(const Config& config) : config_(config) {}
 
-    // Returns the UDP payload with Ethernet padding stripped. A frame that ends after its payload
-    // started (or carries rx_err) still yields its partial payload with err set, because the RTL is
-    // cut-through and has already streamed those bytes. An empty payload yields nothing.
+    // Returns the UDP payload with Ethernet padding stripped. Legacy frame-level `rx_err = true`
+    // delivers the full available payload with err = true and empty beat_err; use parse_beats() for
+    // exact cut-through beat-level error behavior matching tf_eth_udp_parser.
     std::optional<UdpPayload> parse(Bytes frame, bool rx_err = false);
 
     // Beat-accurate overload: rx_beat_err[b] != 0 marks 64-bit wire beat b (bytes [8*b .. 8*b+7])

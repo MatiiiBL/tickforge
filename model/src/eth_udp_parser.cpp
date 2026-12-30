@@ -35,10 +35,52 @@ std::optional<UdpPayload> EthUdpParser::parse(Bytes frame, bool rx_err) {
     if (!rx_err) {
         return parse_beats(frame, {});
     }
-    const std::size_t n_beats = std::max<std::size_t>(1, (frame.size() + 7) / 8);
-    std::vector<std::uint8_t> beat_err(n_beats, 0);
-    beat_err.back() = 1;
-    return parse_beats(frame, beat_err);
+    ++stats_.rx_pkt;
+    const auto drop = [](std::uint64_t& counter) -> std::optional<UdpPayload> {
+        ++counter;
+        return std::nullopt;
+    };
+    if (frame.size() < kMinFrameLen) {
+        return drop(stats_.drop_err);
+    }
+    if (read_be<2>(frame, 12) != 0x0800) {
+        return drop(stats_.drop_eth);
+    }
+    const std::size_t ihl_bytes = (frame[kEthLen] & 0x0Fu) * 4u;
+    if ((frame[kEthLen] >> 4) != 4 || ihl_bytes < 20) {
+        return drop(stats_.drop_ip);
+    }
+    const std::size_t payload_offset = kEthLen + ihl_bytes + kUdpHeaderLen;
+    if (frame.size() < payload_offset) {
+        return drop(stats_.drop_err);
+    }
+    if (!ipv4_checksum_ok(frame.subspan(kEthLen, ihl_bytes))) {
+        return drop(stats_.drop_csum);
+    }
+    if ((read_be<2>(frame, kEthLen + 6) & 0x3FFF) != 0) {
+        return drop(stats_.drop_frag);
+    }
+    if (frame[kEthLen + 9] != 17) {
+        return drop(stats_.drop_udp);
+    }
+    if (config_.dst_ip && read_be<4>(frame, kEthLen + 16) != *config_.dst_ip) {
+        return drop(stats_.drop_ip);
+    }
+    const std::size_t udp_offset = kEthLen + ihl_bytes;
+    if (config_.dst_port && read_be<2>(frame, udp_offset + 2) != *config_.dst_port) {
+        return drop(stats_.drop_udp);
+    }
+    const std::size_t total_len = read_be<2>(frame, kEthLen + 2);
+    const std::size_t udp_len = read_be<2>(frame, udp_offset + 4);
+    if (udp_len < kUdpHeaderLen || total_len < ihl_bytes + udp_len) {
+        return drop(stats_.drop_len);
+    }
+    ++stats_.drop_err;
+    const std::size_t streamed = std::min(udp_len - kUdpHeaderLen, frame.size() - payload_offset);
+    if (streamed == 0) {
+        return std::nullopt;
+    }
+    return UdpPayload{frame.subspan(payload_offset, streamed), true, {}};
 }
 
 std::optional<UdpPayload> EthUdpParser::parse_beats(Bytes frame, std::span<const std::uint8_t> rx_beat_err) {
@@ -58,7 +100,7 @@ std::optional<UdpPayload> EthUdpParser::parse_beats(Bytes frame, std::span<const
     };
 
     const std::size_t n_beats = (frame.size() + 7) / 8;
-    const auto first_err = find_first_err(n_beats);
+    const auto first_err = find_first_err(std::max<std::size_t>(1, n_beats));
 
     if (frame.size() < kMinFrameLen) {
         return drop(first_err ? stats_.drop_err : stats_.drop_len);

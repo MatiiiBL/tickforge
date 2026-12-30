@@ -34,6 +34,8 @@ Replays INPUT through the tickforge reference model. Simulation only.
 INPUT is a file or "-" for stdin. The format is detected from the first byte:
   ITCH 5.0 binary   [2B big-endian length][message]..., plain or gzip
   frame JSONL       one {"hex": "<Ethernet frame>", "err": 0|1} object per line
+                    optional keys: "beat_err": [0|1,...], "err_beat": k,
+                    "rx_cycle": N (with --cycle-mode), "req_ready": 0|1
 
 Symbols and input
   --symbols A,B,...        up to 8 tickers (default AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD)
@@ -284,6 +286,9 @@ Options parse_options(int argc, char** argv) {
     if (opt.input.empty()) {
         throw UsageError("INPUT is missing");
     }
+    if (opt.engine.time_mode == Engine::TimeMode::Timestamp && opt.engine.clock_period_ns == 0) {
+        throw UsageError("--clock-ns: must be nonzero in timestamp mode");
+    }
     if (opt.symbols.size() > kNumSymbols) {
         throw UsageError("--symbols: at most 8 symbols");
     }
@@ -518,23 +523,48 @@ private:
                     throw std::runtime_error("no \"hex\" member");
                 }
                 decode_hex(*hex, frame);
-                const auto err = json_member(*line, "err");
-                rx_err = err && *err != "0" && *err != "false" && *err != "null";
+                if (const auto err = json_member(*line, "err")) {
+                    rx_err = parse_bool("err", *err);
+                }
                 const std::size_t n_beats = (frame.size() + 7) / 8;
-                if (const auto arr = json_member(*line, "beat_err"); arr && *arr != "null") {
+                const auto arr = json_member(*line, "beat_err");
+                const auto idx = json_member(*line, "err_beat");
+                const bool has_arr = arr && *arr != "null";
+                const bool has_idx = idx && *idx != "null";
+                if (has_arr && has_idx) {
+                    throw std::runtime_error("specify at most one of \"beat_err\" and \"err_beat\"");
+                }
+                if (has_arr) {
                     has_beat_err = true;
                     parse_beat_err_array(*arr, beat_err);
-                } else if (const auto idx = json_member(*line, "err_beat"); idx && *idx != "null") {
+                    if (beat_err.size() > n_beats) {
+                        throw std::runtime_error("\"beat_err\" length exceeds frame beat count");
+                    }
+                    const bool any_beat_err = std::any_of(beat_err.begin(), beat_err.end(),
+                                                          [](std::uint8_t v) { return v != 0; });
+                    if (rx_err && !any_beat_err) {
+                        throw std::runtime_error("contradictory \"err\": 1 with clean \"beat_err\"");
+                    }
+                } else if (has_idx) {
                     has_beat_err = true;
                     const std::size_t err_idx = parse_number<std::size_t>("err_beat", *idx);
-                    beat_err.assign(std::max(n_beats, err_idx + 1), 0);
+                    if (err_idx >= n_beats) {
+                        throw std::runtime_error("\"err_beat\" out of range for frame");
+                    }
+                    beat_err.assign(n_beats, 0);
                     beat_err[err_idx] = 1;
                 }
                 if (const auto cyc = json_member(*line, "rx_cycle"); cyc && *cyc != "null") {
                     rx_cycle = parse_number<std::uint64_t>("rx_cycle", *cyc);
+                    if (has_rx_cycle_ && *rx_cycle < last_rx_cycle_ &&
+                        static_cast<std::uint32_t>(*rx_cycle - last_rx_cycle_) > 0x8000'0000u) {
+                        throw std::runtime_error("\"rx_cycle\" decreased without 32-bit wrap");
+                    }
+                    has_rx_cycle_ = true;
+                    last_rx_cycle_ = *rx_cycle;
                 }
                 if (const auto rr = json_member(*line, "req_ready"); rr && *rr != "null") {
-                    req_ready = *rr != "0" && *rr != "false";
+                    req_ready = parse_bool("req_ready", *rr);
                 }
             } catch (const std::runtime_error& error) {
                 throw std::runtime_error("line " + std::to_string(line_number) + ": " + error.what());
@@ -542,7 +572,7 @@ private:
             std::optional<std::uint64_t> frame_cycle;
             if (opt_.engine.time_mode == Engine::TimeMode::ExplicitCycle) {
                 if (rx_cycle) {
-                    wire_cycle_ = std::max(wire_cycle_, *rx_cycle);
+                    wire_cycle_ = *rx_cycle;
                     frame_cycle = *rx_cycle;
                 } else {
                     wire_cycle_ += ((frame.size() + 7) / 8) * std::uint64_t{opt_.beat_cycles};
@@ -551,6 +581,16 @@ private:
             }
             on_frame(frame, rx_err, has_beat_err ? &beat_err : nullptr, frame_cycle, req_ready);
         }
+    }
+
+    static bool parse_bool(std::string_view key, std::string_view text) {
+        if (text == "0" || text == "false" || text == "null") {
+            return false;
+        }
+        if (text == "1" || text == "true") {
+            return true;
+        }
+        throw std::runtime_error(std::string(key) + ": expected 0, 1, false, true, or null");
     }
 
     static void parse_beat_err_array(std::string_view text, std::vector<std::uint8_t>& out) {
@@ -610,10 +650,13 @@ private:
                                      : mold_.parse(payload->data, payload->err);
         if (result.request) {
             const bool accepted = engine_.on_gap_request(req_ready);
-            if (accepted && trace_) {
-                json_.clear();
-                write_gap_request(json_, *result.request);
-                trace_->write_line(json_.str());
+            if (accepted) {
+                engine_.flush_gap_request(req_ready);  // Held high for the frame drains the 1-entry slot.
+                if (trace_) {
+                    json_.clear();
+                    write_gap_request(json_, *result.request);
+                    trace_->write_line(json_.str());
+                }
             }
         } else {
             engine_.flush_gap_request(req_ready);
@@ -645,6 +688,8 @@ private:
     JsonWriter json_;
     std::uint64_t msgs_ = 0;
     std::uint64_t wire_cycle_ = 0;
+    std::uint64_t last_rx_cycle_ = 0;
+    bool has_rx_cycle_ = false;
     bool frames_ = false;
     double elapsed_s_ = 0;
     std::string input_error_;

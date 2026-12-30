@@ -227,4 +227,11 @@ TEST(eth, parse_beats_odd_and_even_ihl_errors) {
         CHECK(udp && !udp->err && udp->beat_err.empty() && udp->data.size() == odd_pay.size());
         CHECK_EQ(parser.stats().udp_pass, 1u);
     }
+    {
+        // Zero-byte errored frame counts as drop_err (matching tf_eth_udp_parser), not drop_len.
+        EthUdpParser parser({});
+        CHECK(!parser.parse_beats({}, std::vector<std::uint8_t>{1}).has_value());
+        CHECK_EQ(parser.stats().drop_err, 1u);
+        CHECK_EQ(parser.stats().drop_len, 0u);
+    }
 }

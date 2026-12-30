@@ -178,4 +178,43 @@ TEST(risk, hw_exact_pos_clamp_wrap_and_fifo_ring) {
     CHECK_EQ(burst.check(order(B, 1), 100), 0);  // 1 pops -> 15 -> push 100 -> 16
     CHECK_EQ(burst.check(order(B, 1), 101), 0);  // 1 pops -> 15 -> push 101 -> 16
     CHECK_EQ(burst.check(order(B, 1), 116), 0);
+
+    // 6. Idle gap > 2^32 cycles clears expired entries (no 32-bit wrap false reject).
+    auto gap_cfg = relaxed();
+    gap_cfg.hw_exact = true;
+    gap_cfg.rate_en = true;
+    gap_cfg.max_orders_per_win = 1;
+    gap_cfg.rate_window_cycles = 1000;
+    RiskCheck idle(gap_cfg);
+    CHECK_EQ(idle.check(order(B, 1), 0), 0);
+    CHECK_EQ(idle.check(order(B, 1), (1ULL << 32) + 500), 0);
+    CHECK_EQ(idle.check(order(B, 1), (2ULL << 32) + 1499), 0);
+
+    // 7. Nonzero rate_window_cycles mutations with explicit cycle match tf_risk_check.
+    {
+        // Grow 10 -> 1000 after entry at 0 already expired at 10.
+        auto c = relaxed();
+        c.hw_exact = true;
+        c.rate_en = true;
+        c.max_orders_per_win = 1;
+        c.rate_window_cycles = 10;
+        RiskCheck r(c);
+        CHECK_EQ(r.check(order(B, 1), 0), 0);
+        r.set_rate_config(true, 1, 1000, 50);
+        CHECK_EQ(r.check(order(B, 1), 50), 0);
+    }
+    {
+        // Shrink 1000 -> 10 with 2 entries [0, 1]; at cycle 102 only 1 pops per cycle -> eff=1 blocks max=1.
+        auto c = relaxed();
+        c.hw_exact = true;
+        c.rate_en = true;
+        c.max_orders_per_win = 2;
+        c.rate_window_cycles = 1000;
+        RiskCheck r(c);
+        CHECK_EQ(r.check(order(B, 1), 0), 0);
+        CHECK_EQ(r.check(order(B, 1), 1), 0);
+        r.set_rate_config(true, 1, 10, 102);
+        CHECK_EQ(r.check(order(B, 1), 102), kRejRate);
+        CHECK_EQ(r.check(order(B, 1), 103), 0);
+    }
 }
