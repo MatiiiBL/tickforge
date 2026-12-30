@@ -1,0 +1,46 @@
+# Market data (NEVER commit NASDAQ files or large captures)
+data/
+*.gz
+*.itch
+*.ITCH50
+*.pcap
+*.pcapng
+*.md5sum
+*.done
+
+# Build and simulation outputs
+build/
+sim_build/
+results.xml
+*.vcd
+*.fst
+*.ghw
+*.log
+*.o
+*.a
+*.so
+*.dylib
+obj_dir/
+
+# Synthesis / place-and-route artifacts (summaries under results/ are committed)
+*.bit
+*.config
+*.svf
+*.ys.json
+*.pnr.json
+synth_build/
+formal_build/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node / dashboard
+dashboard/node_modules/
+dashboard/dist/
+
+# OS / editors
+.DS_Store
+*.swp
