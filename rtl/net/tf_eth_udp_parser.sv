@@ -1,11 +1,16 @@
 // Ethernet II + IPv4 (IHL 5..15) + UDP parser (docs/architecture.md 4.3).
 //
 // Cut-through: payload is realigned to lane 0 and leaves one cycle after the beat that completes
-// each output word. The UDP payload starts at byte 22 + 4*IHL, so only two alignments exist:
+// each output word (two for a residue left by the frame's last beat, or a payload that fits in the
+// first beat). The UDP payload starts at byte 22 + 4*IHL, so only two alignments exist:
 // lane 2 (odd IHL) and lane 6 (even IHL).
 //
 // The final output word is released only once the frame end is known: when Ethernet padding follows
 // the payload, that word waits for rx_tlast so a late rx_tuser_err is never missed.
+//
+// udp_ts belongs to the latest rx beat in the word. A message that ends in the part of the word
+// carried over from the previous beat is therefore stamped one rx beat after its true arrival; the
+// last message of a datagram is always exact.
 //
 // Every frame increments stat_rx_pkt_cnt and exactly one of pass / drop_*, at its rx_tlast beat.
 // First match wins:
@@ -62,7 +67,7 @@ module tf_eth_udp_parser (
         ST_HDR,     // collecting headers
         ST_PAY,     // streaming payload, res_q holds a partial word
         ST_HOLD,    // payload complete, res_q holds the final word until rx_tlast
-        ST_FLUSH,   // frame ended, res_q still has to be sent
+        ST_FLUSH,   // send res_q as the final word, rx stalled for one cycle
         ST_DRAIN    // discarding the rest of the frame
     } state_e;
 
@@ -72,6 +77,10 @@ module tf_eth_udp_parser (
 
     function automatic logic [31:0] sat_inc(input logic [31:0] cnt, input logic en);
         sat_inc = (en && (cnt != 32'hFFFF_FFFF)) ? cnt + 32'd1 : cnt;
+    endfunction
+
+    function automatic logic udp_len_ok(input logic [15:0] len, input logic [15:0] ip_payload);
+        udp_len_ok = (len[15:3] != 13'd0) && (len <= ip_payload);
     endfunction
 
     // Number of valid bytes in an MSB-first contiguous keep mask.
@@ -110,16 +119,20 @@ module tf_eth_udp_parser (
     logic [3:0]  beat_q;            // beat index within the frame, saturates at 15
     logic        err_q;             // rx_tuser_err seen earlier in this frame
     logic [3:0]  ihl_q;
-    logic [3:0]  hdr_last_q;        // beat in which the UDP header ends and the payload starts
+    logic [3:0]  hdr_left_q;        // beats before the one that ends the UDP header
+    logic        ip_tail_q;         // this beat carries the end of the IPv4 header
+    logic        sum_one_q;         // ... and only its first 16-bit word belongs to it (odd IHL)
+    logic        at_hdr_last_q;     // this beat ends the UDP header and starts the payload
     logic [20:0] sum_q;             // 30 words * 0xFFFF fits in 21 bits, folded once at the end
     logic [15:0] total_len_q;
     logic [15:0] ip_pay_q;          // total_len - IHL*4
     logic        ip_len_ok_q;
     logic        frag_q;
     logic        proto_ok_q;
-    logic [31:0] dst_ip_q;
-    logic [15:0] dport_q;
-    logic [15:0] ulen_q;
+    logic        ip_hi_ok_q, ip_lo_ok_q;    // destination IP halves match cfg_dst_ip
+    logic        dport_ok_q;                // odd IHL: destination port matches
+    logic        ulen_ok_q;                 // odd IHL: udp_len is consistent
+    logic [15:0] ulen_q;                    // odd IHL: udp_len
 
     // Payload
     logic [15:0] plen_q;
@@ -129,6 +142,7 @@ module tf_eth_udp_parser (
     logic [31:0] res_ts_q;
     logic        res_err_q, res_err_d;
     logic        res_load;
+    logic        more_q, more_d;        // ST_FLUSH: frame not finished yet, drain it afterwards
 
     logic        out_free, take;
     assign out_free = !udp_valid || udp_ready;
@@ -145,33 +159,30 @@ module tf_eth_udp_parser (
     // -------------------------------------------------------------------------
     logic        odd;               // odd IHL: payload starts at lane 2, else lane 6
     logic [3:0]  sh, room;          // payload start lane; payload lanes in the first payload beat
-    logic        ip_tail;           // beat carrying the end of the IPv4 header
-    logic        at_hdr_last, hdr_done;
-    logic [15:0] dport, ulen, plen;
-    logic [16:0] csum_fold;
-    logic        csum_ok, len_ok;
+    logic        hdr_done;
+    logic        dport_ok, ulen_ok;
+    logic [15:0] ulen;
+    logic        csum_ok;
     reason_e     hdr_rsn;
 
     assign odd         = ihl_q[0];
     assign sh          = odd ? 4'd2 : 4'd6;
     assign room        = odd ? 4'd6 : 4'd2;
-    assign ip_tail     = (beat_q + 4'd1 == hdr_last_q);
-    assign at_hdr_last = (beat_q == hdr_last_q) && (beat_q > 4'd1);
-    assign hdr_done    = at_hdr_last && (nb >= sh);
-    assign dport       = odd ? dport_q : rx_tdata[63:48];
-    assign ulen        = odd ? ulen_q  : rx_tdata[47:32];
-    assign plen        = ulen - 16'd8;
-    assign csum_fold   = {1'b0, sum_q[15:0]} + {12'd0, sum_q[20:16]};
-    assign csum_ok     = (csum_fold == 17'h0_FFFF);
-    assign len_ok      = ip_len_ok_q && (ulen >= 16'd8) && (ulen <= ip_pay_q);
+    assign hdr_done    = at_hdr_last_q && (nb >= sh);
+    // With an odd IHL the port and length arrived (and were checked) one beat earlier.
+    assign dport_ok    = odd ? dport_ok_q : (rx_tdata[63:48] == cfg_dst_port);
+    assign ulen        = odd ? ulen_q     : rx_tdata[47:32];
+    assign ulen_ok     = odd ? ulen_ok_q  : udp_len_ok(rx_tdata[47:32], ip_pay_q);
+    // Folding the carries back in must give 0xFFFF, i.e. sum[15:0] == 0xFFFF - sum[20:16].
+    assign csum_ok     = (sum_q[15:0] == ~{11'd0, sum_q[20:16]});
 
     always_comb begin
         if      (!csum_ok)                                          hdr_rsn = RSN_CSUM;
         else if (frag_q)                                            hdr_rsn = RSN_FRAG;
         else if (!proto_ok_q)                                       hdr_rsn = RSN_UDP;
-        else if (cfg_filter_ip_en && (dst_ip_q != cfg_dst_ip))      hdr_rsn = RSN_IP;
-        else if (cfg_filter_port_en && (dport != cfg_dst_port))     hdr_rsn = RSN_UDP;
-        else if (!len_ok)                                           hdr_rsn = RSN_LEN;
+        else if (cfg_filter_ip_en && !(ip_hi_ok_q && ip_lo_ok_q))   hdr_rsn = RSN_IP;
+        else if (cfg_filter_port_en && !dport_ok)                   hdr_rsn = RSN_UDP;
+        else if (!(ip_len_ok_q && ulen_ok))                         hdr_rsn = RSN_LEN;
         else                                                        hdr_rsn = RSN_PASS;
     end
 
@@ -185,21 +196,27 @@ module tf_eth_udp_parser (
     // -------------------------------------------------------------------------
     logic [63:0] beat_tail;         // payload lanes left over after completing a word
     logic [63:0] word;              // residue + leading lanes of the current beat
+    logic [3:0]  first_room;        // lanes of the first payload beat that hold frame bytes
     logic [3:0]  first_nb;          // payload bytes in the first payload beat
-    logic        first_fits, first_trunc;
+    logic        first_short, first_fits, first_trunc;
     logic [3:0]  have;              // payload bytes in the current ST_PAY beat
-    logic        pay_ends, pay_trunc;
+    logic        pay_long, pay_ends, pay_trunc;
     logic [3:0]  word_nb;
 
     assign beat_tail   = odd ? {rx_tdata[47:0], 16'd0} : {rx_tdata[15:0], 48'd0};
     assign word        = odd ? {res_q[63:16], rx_tdata[63:48]} : {res_q[63:48], rx_tdata[63:16]};
 
-    assign first_fits  = (plen <= {12'd0, room});
-    assign first_nb    = (plen < {12'd0, nb - sh}) ? plen[3:0] : (nb - sh);
-    assign first_trunc = (plen > {12'd0, nb - sh});
+    // udp_len 8..15 is a payload of 0..7 bytes, given by its low three bits. Only those can end in
+    // the first payload beat, which has room for at most 6.
+    assign first_short = (ulen[15:3] == 13'd1);
+    assign first_room  = nb - sh;
+    assign first_fits  = first_short && ({1'b0, ulen[2:0]} <= room);
+    assign first_trunc = !first_short || ({1'b0, ulen[2:0]} > first_room);
+    assign first_nb    = first_trunc ? first_room : {1'b0, ulen[2:0]};
 
-    assign pay_ends    = (pay_rem_q <= 16'd8);
-    assign pay_trunc   = (pay_rem_q > {12'd0, nb});
+    assign pay_long    = (pay_rem_q[15:4] != 12'd0);
+    assign pay_ends    = !pay_long && (pay_rem_q[3:0] <= 4'd8);
+    assign pay_trunc   = pay_long || (pay_rem_q[3:0] > nb);
     assign have        = pay_trunc ? nb : pay_rem_q[3:0];
     assign word_nb     = room + ((have < sh) ? have : sh);
 
@@ -210,14 +227,13 @@ module tf_eth_udp_parser (
     logic [63:0] em_data;
     logic [3:0]  em_nb;
     logic [31:0] em_ts;
-    logic [15:0] em_len;
     reason_e     fin_rsn;           // classification applied when rx_tlast is taken
 
     always_comb begin
         state_d    = state_q;
         drop_rsn_d = drop_rsn_q;
         pay_rem_d  = pay_rem_q;
-        res_load   = 1'b0;
+        res_load   = take && ((state_q == ST_HDR) || (state_q == ST_PAY));
         res_d      = beat_tail;
         res_nb_d   = 4'd0;
         res_err_d  = 1'b0;
@@ -227,7 +243,7 @@ module tf_eth_udp_parser (
         em_last    = 1'b0;
         em_err     = 1'b0;
         em_ts      = rx_ts;
-        em_len     = plen_q;
+        more_d     = more_q;
         fin_rsn    = RSN_PASS;
 
         case (state_q)
@@ -241,32 +257,22 @@ module tf_eth_udp_parser (
                         drop_rsn_d = hdr_rsn;
                         state_d    = ST_DRAIN;
                     end else begin
-                        em_data   = beat_tail;
-                        em_nb     = first_nb;
-                        em_len    = plen;
-                        pay_rem_d = plen - {12'd0, room};
-                        res_load  = 1'b1;
+                        pay_rem_d = ulen - (odd ? 16'd14 : 16'd10);     // udp_len - 8 - room
                         res_nb_d  = first_nb;
-                        if (err_now) begin
-                            em_v       = (first_nb != 4'd0);
-                            em_last    = 1'b1;
-                            em_err     = 1'b1;
-                            fin_rsn    = RSN_ERR;
+                        res_err_d = err_now || first_trunc;
+                        if (err_now || rx_tlast) begin
+                            fin_rsn    = err_now ? RSN_ERR : (first_trunc ? RSN_LEN : RSN_PASS);
                             drop_rsn_d = RSN_ERR;
-                            state_d    = ST_DRAIN;
-                        end else if (rx_tlast) begin
-                            em_v    = (first_nb != 4'd0);
-                            em_last = 1'b1;
-                            em_err  = first_trunc;
-                            fin_rsn = first_trunc ? RSN_LEN : RSN_PASS;
+                            more_d     = !rx_tlast;
+                            state_d    = ST_FLUSH;
                         end else begin
-                            state_d = first_fits ? ST_HOLD : ST_PAY;
+                            state_d    = first_fits ? ST_HOLD : ST_PAY;
                         end
                     end
                 end else begin
                     fin_rsn = err_now ? RSN_ERR : RSN_LEN;
                 end
-                if (rx_tlast) state_d = ST_HDR;
+                if (rx_tlast && (state_d != ST_FLUSH)) state_d = ST_HDR;
                 // Beat 1 rejects that end immediately are runts.
                 if (rx_tlast && (beat_q == 4'd1)) fin_rsn = err_now ? RSN_ERR : RSN_LEN;
             end
@@ -274,7 +280,6 @@ module tf_eth_udp_parser (
             ST_PAY: if (take) begin
                 em_v      = 1'b1;
                 pay_rem_d = pay_rem_q - 16'd8;
-                res_load  = 1'b1;
                 if (rx_tuser_err) begin
                     em_nb      = word_nb;
                     em_last    = 1'b1;
@@ -296,6 +301,7 @@ module tf_eth_udp_parser (
                     end else begin
                         res_nb_d  = have - sh;
                         res_err_d = pay_trunc;
+                        more_d    = 1'b0;
                         state_d   = rx_tlast ? ST_FLUSH : ST_HOLD;
                     end
                 end
@@ -322,8 +328,8 @@ module tf_eth_udp_parser (
                 em_last = 1'b1;
                 em_err  = res_err_q;
                 if (out_free) begin
-                    em_v    = 1'b1;
-                    state_d = ST_HDR;
+                    em_v    = (res_nb_q != 4'd0);
+                    state_d = more_q ? ST_DRAIN : ST_HDR;
                 end
             end
 
@@ -342,31 +348,38 @@ module tf_eth_udp_parser (
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            state_q     <= ST_HDR;
-            drop_rsn_q  <= RSN_PASS;
-            beat_q      <= 4'd0;
-            err_q       <= 1'b0;
-            ihl_q       <= 4'd5;
-            hdr_last_q  <= 4'd5;
-            sum_q       <= 21'd0;
-            total_len_q <= 16'd0;
-            ip_pay_q    <= 16'd0;
-            ip_len_ok_q <= 1'b0;
-            frag_q      <= 1'b0;
-            proto_ok_q  <= 1'b0;
-            dst_ip_q    <= 32'd0;
-            dport_q     <= 16'd0;
-            ulen_q      <= 16'd0;
-            plen_q      <= 16'd0;
-            pay_rem_q   <= 16'd0;
-            res_q       <= 64'd0;
-            res_nb_q    <= 4'd0;
-            res_ts_q    <= 32'd0;
-            res_err_q   <= 1'b0;
+            state_q       <= ST_HDR;
+            drop_rsn_q    <= RSN_PASS;
+            beat_q        <= 4'd0;
+            err_q         <= 1'b0;
+            ihl_q         <= 4'd5;
+            hdr_left_q    <= 4'd0;
+            ip_tail_q     <= 1'b0;
+            sum_one_q     <= 1'b0;
+            at_hdr_last_q <= 1'b0;
+            sum_q         <= 21'd0;
+            total_len_q   <= 16'd0;
+            ip_pay_q      <= 16'd0;
+            ip_len_ok_q   <= 1'b0;
+            frag_q        <= 1'b0;
+            proto_ok_q    <= 1'b0;
+            ip_hi_ok_q    <= 1'b0;
+            ip_lo_ok_q    <= 1'b0;
+            dport_ok_q    <= 1'b0;
+            ulen_ok_q     <= 1'b0;
+            ulen_q        <= 16'd0;
+            plen_q        <= 16'd0;
+            pay_rem_q     <= 16'd0;
+            res_q         <= 64'd0;
+            res_nb_q      <= 4'd0;
+            res_ts_q      <= 32'd0;
+            res_err_q     <= 1'b0;
+            more_q        <= 1'b0;
         end else begin
             state_q    <= state_d;
             drop_rsn_q <= drop_rsn_d;
             pay_rem_q  <= pay_rem_d;
+            more_q     <= more_d;
 
             if (take) begin
                 beat_q <= rx_tlast ? 4'd0 : ((beat_q == 4'd15) ? 4'd15 : beat_q + 4'd1);
@@ -380,11 +393,18 @@ module tf_eth_udp_parser (
                 res_ts_q  <= rx_ts;
             end
 
+            if (take) begin
+                hdr_left_q    <= hdr_left_q - 4'd1;
+                ip_tail_q     <= !rx_tlast && (beat_q > 4'd1) && (hdr_left_q == 4'd2);
+                sum_one_q     <= !rx_tlast && (beat_q > 4'd1) && (hdr_left_q == 4'd2) && odd;
+                at_hdr_last_q <= !rx_tlast && ip_tail_q;
+            end
+
             if (take && (state_q == ST_HDR)) begin
                 case (beat_q)
                     4'd1: begin
                         ihl_q      <= rx_tdata[11:8];
-                        hdr_last_q <= 4'(({1'b0, rx_tdata[11:8]} + 5'd5) >> 1);
+                        hdr_left_q <= 4'(({1'b0, rx_tdata[11:8]} + 5'd1) >> 1);
                         sum_q      <= {5'd0, rx_tdata[15:0]};
                     end
                     4'd2: begin
@@ -393,27 +413,28 @@ module tf_eth_udp_parser (
                         proto_ok_q  <= (rx_tdata[7:0] == 8'd17);
                     end
                     4'd3: begin
-                        dst_ip_q[31:16] <= rx_tdata[15:0];
-                        ip_pay_q        <= total_len_q - {10'd0, ihl_q, 2'b00};
-                        ip_len_ok_q     <= (total_len_q >= ({10'd0, ihl_q, 2'b00} + 16'd8));
+                        ip_hi_ok_q  <= (rx_tdata[15:0] == cfg_dst_ip[31:16]);
+                        ip_pay_q    <= total_len_q - {10'd0, ihl_q, 2'b00};
+                        ip_len_ok_q <= (total_len_q >= ({10'd0, ihl_q, 2'b00} + 16'd8));
                     end
-                    4'd4: dst_ip_q[15:0] <= rx_tdata[63:48];
+                    4'd4: ip_lo_ok_q <= (rx_tdata[63:48] == cfg_dst_ip[15:0]);
                     default: ;
                 endcase
 
-                // The IPv4 header ends in the beat before hdr_last_q: 1 word (odd IHL) or 3 (even).
-                if ((beat_q > 4'd1) && (beat_q < hdr_last_q)) begin
+                // The last IPv4 header beat holds one header word (odd IHL) or three (even).
+                if ((beat_q > 4'd1) && !at_hdr_last_q) begin
                     sum_q <= sum_q
                            + {5'd0, rx_tdata[63:48]}
-                           + ((ip_tail && odd) ? 21'd0 : {5'd0, rx_tdata[47:32]})
-                           + ((ip_tail && odd) ? 21'd0 : {5'd0, rx_tdata[31:16]})
-                           + (ip_tail          ? 21'd0 : {5'd0, rx_tdata[15:0]});
+                           + (sum_one_q ? 21'd0 : {5'd0, rx_tdata[47:32]})
+                           + (sum_one_q ? 21'd0 : {5'd0, rx_tdata[31:16]})
+                           + (ip_tail_q ? 21'd0 : {5'd0, rx_tdata[15:0]});
                 end
-                if (ip_tail) begin  // odd IHL: destination port and length are in this beat
-                    dport_q <= rx_tdata[31:16];
-                    ulen_q  <= rx_tdata[15:0];
+                if (ip_tail_q) begin
+                    dport_ok_q <= (rx_tdata[31:16] == cfg_dst_port);
+                    ulen_q     <= rx_tdata[15:0];
+                    ulen_ok_q  <= udp_len_ok(rx_tdata[15:0], ip_pay_q);
                 end
-                if (hdr_done) plen_q <= plen;
+                if (at_hdr_last_q) plen_q <= ulen - 16'd8;
             end
         end
     end
@@ -443,7 +464,7 @@ module tf_eth_udp_parser (
             udp_tlast     <= em_last;
             udp_tuser_err <= em_err;
             udp_ts        <= em_ts;
-            udp_len       <= em_len;
+            udp_len       <= plen_q;
         end else if (udp_ready) begin
             udp_valid     <= 1'b0;
         end
