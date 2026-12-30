@@ -4,8 +4,7 @@
 // cfg_static_locate[i] when cfg_static_locate_en[i] is set, else the one learned from 'R'. If several
 // slots share a locate the lowest index wins.
 //
-// dec_ready depends on dec_msg: a message that produces no command is consumed at once, even while
-// an earlier command waits for cmd_ready. Commands snapshot sym_halted, so ordering is preserved.
+// Every message takes one cycle; the input stalls only while a command waits for cmd_ready.
 //
 // Each message is accounted as follows: 'S' and matching A/F/E/C/X/D/U in stat_pass_cnt (when
 // loaded into the command register), 'R' for a configured symbol in stat_dir_bind_cnt, 'H' for a
@@ -44,10 +43,13 @@ module tf_symbol_filter (
 
     logic [N-1:0][15:0] locate_q;       // learned from 'R'
     logic [N-1:0]       locate_valid_q;
+    logic [N-1:0]       bind_slot;      // 'R' accepted for this slot
+    logic [N-1:0][15:0] cam_loc_q;      // locate each slot compares against, static or learned
+    logic [N-1:0]       cam_valid_q;
     logic [N-1:0]       halt_known_q;   // an 'H' has been seen for the slot
     logic [N-1:0]       halted_q;
 
-    assign sym_locate_valid = cfg_sym_en & (cfg_static_locate_en | locate_valid_q);
+    assign sym_locate_valid = cam_valid_q;
     // Until the first 'H', a slot follows the configured default.
     assign sym_halted = (halt_known_q & halted_q)
                       | (~halt_known_q & {N{!cfg_assume_trading_default}});
@@ -55,31 +57,21 @@ module tf_symbol_filter (
     // -------------------------------------------------------------------------
     // Lookup
     // -------------------------------------------------------------------------
-    logic [N-1:0] loc_hit, name_hit, sel;       // sel: lowest matching slot, one-hot
+    logic [N-1:0] loc_hit, name_hit;
     always_comb begin
         for (int i = 0; i < N; i++) begin
-            loc_hit[i]  = sym_locate_valid[i]
-                        && (dec_msg.stock_locate == (cfg_static_locate_en[i] ? cfg_static_locate[i]
-                                                                             : locate_q[i]));
+            loc_hit[i]  = cam_valid_q[i] && (dec_msg.stock_locate == cam_loc_q[i]);
             name_hit[i] = cfg_sym_en[i] && (dec_msg.stock_symbol == cfg_sym_name[i]);
         end
     end
-    assign sel = loc_hit & (~loc_hit + N'(1));
 
-    logic [tf_types_pkg::TF_SYM_W-1:0] sel_idx;
-    logic [63:0]                       sel_name;
-    logic                              sel_halted;
+    logic [tf_types_pkg::TF_SYM_W-1:0] sel_idx;     // lowest matching slot
     always_comb begin
-        sel_idx  = '0;
-        sel_name = '0;
-        for (int i = 0; i < N; i++) begin
-            if (sel[i]) begin
-                sel_idx  = sel_idx  | tf_types_pkg::TF_SYM_W'(i);
-                sel_name = sel_name | cfg_sym_name[i];
-            end
+        sel_idx = '0;
+        for (int i = N - 1; i >= 0; i--) begin
+            if (loc_hit[i]) sel_idx = tf_types_pkg::TF_SYM_W'(i);
         end
     end
-    assign sel_halted = |(sel & sym_halted);
 
     // -------------------------------------------------------------------------
     // Classification
@@ -122,11 +114,13 @@ module tf_symbol_filter (
     end
 
     logic hit, take, bind_en, handled;
+    logic ev_pass_q, ev_filtered_q, ev_bind_q;
     assign hit       = |loc_hit;
     assign emit      = is_sys || (is_book && hit);
-    assign dec_ready = !emit || !cmd_valid || cmd_ready;
+    assign dec_ready = !cmd_valid || cmd_ready;
     assign take      = dec_valid && dec_ready;
     assign bind_en   = is_dir && (|name_hit);
+    assign bind_slot = name_hit & {N{take && is_dir}};
     assign handled   = emit || bind_en || (is_act && hit);
 
     tf_types_pkg::tf_book_cmd_t cmd_d;
@@ -144,8 +138,8 @@ module tf_symbol_filter (
         cmd_d.event_code    = dec_msg.event_code;
         if (!is_sys) begin                      // system events carry no symbol
             cmd_d.sym_idx      = sel_idx;
-            cmd_d.sym_halted   = sel_halted;
-            cmd_d.stock_symbol = sel_name;
+            cmd_d.sym_halted   = sym_halted[sel_idx];
+            cmd_d.stock_symbol = cfg_sym_name[sel_idx];
         end
     end
 
@@ -155,22 +149,34 @@ module tf_symbol_filter (
             cmd_msg           <= '0;
             locate_q          <= '0;
             locate_valid_q    <= '0;
+            cam_loc_q         <= cfg_static_locate;
+            cam_valid_q       <= cfg_sym_en & cfg_static_locate_en;
             halt_known_q      <= '0;
             halted_q          <= '0;
             last_sys_event    <= 8'd0;
             stat_pass_cnt     <= 32'd0;
             stat_filtered_cnt <= 32'd0;
             stat_dir_bind_cnt <= 32'd0;
+            ev_pass_q         <= 1'b0;
+            ev_filtered_q     <= 1'b0;
+            ev_bind_q         <= 1'b0;
         end else begin
-            if (take && emit) begin
-                cmd_valid <= 1'b1;
-                cmd_msg   <= cmd_d;
-            end else if (cmd_ready) begin
-                cmd_valid <= 1'b0;
+            if (dec_ready) begin
+                cmd_valid <= dec_valid && emit;
+                cmd_msg   <= cmd_d;             // don't care while cmd_valid is low
+            end
+
+            // The CAM entry sees an 'R' binding on the same edge as locate_q, so the next message
+            // already matches. Static configuration takes effect one cycle after it changes.
+            for (int i = 0; i < N; i++) begin
+                cam_loc_q[i]   <= cfg_static_locate_en[i] ? cfg_static_locate[i]
+                                : (bind_slot[i] ? dec_msg.stock_locate : locate_q[i]);
+                cam_valid_q[i] <= cfg_sym_en[i]
+                               && (cfg_static_locate_en[i] || bind_slot[i] || locate_valid_q[i]);
             end
 
             for (int i = 0; i < N; i++) begin
-                if (take && is_dir && name_hit[i]) begin
+                if (bind_slot[i]) begin
                     locate_q[i]       <= dec_msg.stock_locate;
                     locate_valid_q[i] <= 1'b1;
                 end
@@ -182,9 +188,13 @@ module tf_symbol_filter (
 
             if (take && is_sys) last_sys_event <= dec_msg.event_code;
 
-            stat_pass_cnt     <= sat_inc(stat_pass_cnt,     take && emit);
-            stat_filtered_cnt <= sat_inc(stat_filtered_cnt, take && !handled);
-            stat_dir_bind_cnt <= sat_inc(stat_dir_bind_cnt, take && bind_en);
+            // Counters run one cycle behind the event.
+            ev_pass_q         <= take && emit;
+            ev_filtered_q     <= take && !handled;
+            ev_bind_q         <= take && bind_en;
+            stat_pass_cnt     <= sat_inc(stat_pass_cnt,     ev_pass_q);
+            stat_filtered_cnt <= sat_inc(stat_filtered_cnt, ev_filtered_q);
+            stat_dir_bind_cnt <= sat_inc(stat_dir_bind_cnt, ev_bind_q);
         end
     end
 
