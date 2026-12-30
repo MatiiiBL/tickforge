@@ -54,3 +54,16 @@ target_link_libraries(model_tests PRIVATE tickforge tickforge_warnings)
 foreach(suite IN LISTS TICKFORGE_TEST_SUITES)
   add_test(NAME unit_${suite} COMMAND model_tests ${suite})
 endforeach()
+
+# End-to-end: scripts/gen_synthetic.py -> tickforge_model, checked against the generator's manifest.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  foreach(mode m1 m2 hostile)
+    add_test(NAME e2e_${mode}
+      COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e_synthetic.py
+        --model $<TARGET_FILE:tickforge_model>
+        --generator ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/gen_synthetic.py
+        --work-dir ${CMAKE_CURRENT_BINARY_DIR}/e2e_${mode}
+        --mode ${mode})
+  endforeach()
+endif()
