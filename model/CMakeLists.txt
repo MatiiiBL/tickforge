@@ -29,6 +29,19 @@ add_library(tickforge STATIC
 target_include_directories(tickforge PUBLIC include)
 target_link_libraries(tickforge PRIVATE tickforge_warnings)
 
+add_executable(tickforge_model
+  apps/input.cpp
+  apps/json.cpp
+  apps/tickforge_model.cpp)
+target_link_libraries(tickforge_model PRIVATE tickforge tickforge_warnings)
+
+# zlib is optional: without it, pipe compressed files in with `gzip -dc FILE | tickforge_model -`.
+find_package(ZLIB)
+if(ZLIB_FOUND)
+  target_link_libraries(tickforge_model PRIVATE ZLIB::ZLIB)
+  target_compile_definitions(tickforge_model PRIVATE TICKFORGE_HAVE_ZLIB=1)
+endif()
+
 enable_testing()
 
 set(TICKFORGE_TEST_SUITES types itch eth mold filter book strategy risk ouch engine)
