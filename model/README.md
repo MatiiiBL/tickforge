@@ -60,20 +60,22 @@ differs will show up as a mismatch:
 **Ethernet and MoldUDP64**
 1. Every frame counts once, in `stat_udp_pass_cnt` or one drop counter. Version, IHL and destination IP
    go to `drop_ip`; protocol and port to `drop_udp`; runts and length errors to `drop_len`.
-2. `expected_seq` becomes `pkt_seq + msg_count` as soon as the header is accepted. Messages lost later
-   in that packet (bad length, truncation) are therefore not requested again.
-3. A heartbeat or end-of-session packet that reveals a gap also advances `expected_seq`, unless
+2. `expected_seq` advances once per emitted message (and resets to `pkt_seq` on a gap when
+   `cfg_drop_on_gap` is clear), matching `tf_moldudp64_parser`, so messages lost in a truncated or
+   bad-length tail show up as a gap on the next packet.
+3. A heartbeat or end-of-session packet that reveals a gap also sets `expected_seq = pkt_seq`, unless
    `cfg_drop_on_gap` is set.
-4. With `udp_tuser_err`, complete blocks are delivered and only `stat_pkt_err_cnt` counts, not the
-   truncated, trailing or malformed counters.
+4. With `udp_tuser_err`, the packet-level model delivers complete blocks and only `stat_pkt_err_cnt`
+   counts (not truncated, trailing or malformed). In RTL, bytes from an errored beat are never used.
 5. `stat_trailing_byte_cnt` counts bytes, not packets.
 
 **Decoder and filter**
 
 6. `stat_book_msg_cnt` is A F E C X D U. S, R and H are in neither that nor `stat_nonbook_cnt`.
-7. `'H'` matches a slot by ticker, like `'R'`. When either matches, it counts as neither passed nor filtered.
+7. `'H'` matches a slot by `stock_locate`, matching `tf_symbol_filter`. When `'R'` or `'H'` matches,
+   it counts as neither passed nor filtered.
 8. A static locate is a reset value; a later `'R'` rebinds it.
-9. Every `'S'` is forwarded and produces one update for slot 0 with both change flags clear.
+9. Every `'S'` is forwarded and produces one update for slot 0 with `stock_symbol = 0` and both change flags clear.
 
 **Order book**
 

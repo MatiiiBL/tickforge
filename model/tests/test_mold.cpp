@@ -131,7 +131,7 @@ TEST(mold, bad_block_length_aborts_the_packet) {
         CHECK_EQ(parser.stats().bad_len, 1u);
         CHECK_EQ(parser.stats().truncated, 0u);
         CHECK_EQ(parser.stats().trailing_byte, 0u);
-        CHECK_EQ(parser.stats().expected_seq, 4u);
+        CHECK_EQ(parser.stats().expected_seq, 2u);
     }
     auto parser = make_parser();
     CHECK(seqs(parser.parse(mold(1, {ByteVec(50, 'I')}))) == (Seqs{1}));  // 50 is the longest legal block.

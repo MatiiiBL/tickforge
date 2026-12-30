@@ -62,7 +62,7 @@ std::optional<BookCmd> SymbolFilter::process(const ItchMsg& msg) {
             }
             return std::nullopt;
         case ItchKind::TradingAction:
-            if (const auto match = find_by_name(msg.stock_symbol)) {
+            if (const auto match = find_by_locate(msg.stock_locate)) {
                 const auto bit = static_cast<std::uint8_t>(1u << *match);
                 stats_.halted = static_cast<std::uint8_t>(msg.event_code != 'T' ? stats_.halted | bit
                                                                                : stats_.halted & ~bit);
@@ -96,7 +96,7 @@ std::optional<BookCmd> SymbolFilter::process(const ItchMsg& msg) {
     cmd.price = msg.price;
     cmd.shares = msg.shares;
     cmd.seq = msg.seq;
-    cmd.stock_symbol = config_.slots[slot].name;
+    cmd.stock_symbol = (msg.kind == ItchKind::Sys) ? 0 : config_.slots[slot].name;
     cmd.event_code = msg.event_code;
     return cmd;
 }

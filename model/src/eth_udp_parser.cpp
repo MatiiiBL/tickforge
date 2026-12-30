@@ -60,7 +60,7 @@ std::optional<UdpPayload> EthUdpParser::parse(Bytes frame, bool rx_err) {
     }
     const std::size_t total_len = read_be<2>(frame, kEthLen + 2);
     const std::size_t udp_len = read_be<2>(frame, udp_offset + 4);
-    if (udp_len < kUdpHeaderLen || total_len != ihl_bytes + udp_len) {
+    if (udp_len < kUdpHeaderLen || total_len < ihl_bytes + udp_len) {
         return drop(stats_.drop_len);
     }
 

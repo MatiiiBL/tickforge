@@ -606,6 +606,7 @@ class Hostile:
         self.feed = feed
         self.log = log
         self.seq = 1
+        self.expected_seq = 1
         self.delivered = []  # What the decoder must receive, in order
         self.expect = {name: Counter() for name in
                        ("eth", "mold", "decoder", "book", "strategy", "risk", "ouch", "position")}
@@ -632,6 +633,10 @@ class Hostile:
         self.expect["mold"]["stat_msg_out_cnt"] += len(delivered)
         self.delivered += delivered
         if session == SESSION:
+            if seq > self.expected_seq:
+                self.expected_seq = seq + len(delivered)
+            else:
+                self.expected_seq += len(delivered)
             self.seq = max(self.seq, seq + (0 if count == MOLD_EOS else count))
 
     def flush(self, tag):
@@ -740,12 +745,15 @@ class Hostile:
         self.packet([], "stale_heartbeat", seq=first)
         mold["stat_hb_cnt"] += 1
 
+        # Under the v1.1 contract, expected_seq advances per emitted message, so each packet
+        # aborted by a bad length or truncation leaves a gap that the next packet requests.
         for length in (0, 51, 0xFFFF):
             good = self.quote(2)
             bad = b"" if length == 0 else b"\xAA" * 51
             payload_fix = {} if length != 0xFFFF else {"claimed": length}
             self.bad_block(good, bad, **payload_fix)
             mold["stat_bad_len_cnt"] += 1
+            mold["stat_gap_cnt"] += 1
 
         good = self.quote(2)
         self.packet([*good, self.filler()], "truncated_block", trim=9, delivered=good)
@@ -754,6 +762,7 @@ class Hostile:
         good = self.quote(1)
         self.packet(good, "count_too_high", count=3, delivered=good)
         mold["stat_truncated_cnt"] += 3
+        mold["stat_gap_cnt"] += 3
 
         self.packet(self.quote(2), "trailing_garbage", extra=b"\xDE\xAD\xBE\xEF\x00\x24A")
         mold["stat_trailing_byte_cnt"] += 7
@@ -798,6 +807,7 @@ class Hostile:
         # Cut-through: the first messages were streamed before the frame ended early in the last one.
         good = self.quote(2)
         self.packet([*good, self.filler()], "truncated_frame", drop="stat_drop_len_cnt", cut=20, delivered=good)
+        self.expect["mold"]["stat_gap_cnt"] += 1
         self.expect["mold"]["stat_pkt_err_cnt"] += 1
 
     def malformed_itch(self):

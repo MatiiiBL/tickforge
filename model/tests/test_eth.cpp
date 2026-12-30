@@ -105,9 +105,13 @@ TEST(eth, drop_reasons) {
     put_be<2>(frame, 38, 7);  // UDP length below its own header
     CHECK(dropped(frame));
     frame = good;
-    put_be<2>(frame, 16, 34);  // total_len disagrees with udp_len
+    put_be<2>(frame, 16, 32);  // total_len shorter than IHL + udp_len
     CHECK(dropped(frame));
     CHECK_EQ(parser.stats().drop_len, 3u);
+
+    frame = good;
+    put_be<2>(frame, 16, 35);  // IPv4 total_len larger than IHL + udp_len (trailing IP padding) is accepted
+    CHECK(!dropped(frame));
 
     frame = good;
     put_be<2>(frame, 20, 0x4000);  // Don't Fragment is fine

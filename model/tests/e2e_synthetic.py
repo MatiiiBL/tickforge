@@ -105,7 +105,8 @@ def main():
         check(book_updates(traces["itch --bounded"], False) == book_updates(traces["frames --bounded"], False),
               "frames and itch traces differ")
         requests = [json.loads(line) for line in traces["frames --bounded"] if '"gap_request"' in line]
-        check([request["req_count"] for request in requests] == [5, 3, 0xFFFF], "gap request counts")
+        check([request["req_count"] for request in requests] == [5, 3, 0xFFFF, 2, 2, 2, 1, 1, 2, 1],
+              f"gap request counts: {[request['req_count'] for request in requests]}")
     else:
         for label, trace in traces.items():
             check(trace == traces["itch --unbounded"], f"trace of {label} differs from the golden itch trace")

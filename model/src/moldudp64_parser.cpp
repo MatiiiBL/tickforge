@@ -67,7 +67,7 @@ MoldUdp64Parser::Result MoldUdp64Parser::parse(Bytes payload, bool udp_err) {
         if (config_.drop_on_gap) {
             return result;
         }
-        stats_.expected_seq = pkt_seq + block_count;
+        stats_.expected_seq = pkt_seq;
     } else if (block_count != 0) {
         const std::uint64_t already_seen = stats_.expected_seq - pkt_seq;
         if (already_seen >= block_count) {
@@ -76,7 +76,6 @@ MoldUdp64Parser::Result MoldUdp64Parser::parse(Bytes payload, bool udp_err) {
             return result;
         }
         skip = already_seen;
-        stats_.expected_seq = pkt_seq + block_count;
     }
 
     std::size_t offset = kHeaderLen;
@@ -98,6 +97,7 @@ MoldUdp64Parser::Result MoldUdp64Parser::parse(Bytes payload, bool udp_err) {
         } else {
             result.messages.push_back({pkt_seq + i, payload.subspan(offset + 2, len)});
             ++stats_.msg_out;
+            ++stats_.expected_seq;
         }
         offset += 2 + len;
     }

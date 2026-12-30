@@ -96,6 +96,8 @@ Parses Ethernet II (14 B) + IPv4 (20 B, supports `IHL = 5..15`) + UDP (8 B). Dro
 - Config inputs: `cfg_filter_ip_en`, `cfg_dst_ip[31:0]`, `cfg_filter_port_en`, `cfg_dst_port[15:0]`.
 - Input stream: `rx_valid`, `rx_ready`, `rx_tdata[63:0]`, `rx_tkeep[7:0]`, `rx_tlast`, `rx_tuser_err`, `rx_ts[31:0]`.
 - Output stream: `udp_valid`, `udp_ready`, `udp_tdata[63:0]`, `udp_tkeep[7:0]`, `udp_tlast`, `udp_tuser_err`, `udp_ts[31:0]`, `udp_len[15:0]` (UDP payload byte length = `header.udp_len - 8`).
+- Length policy (v1.1 reconciliation with WP B): accepts `udp_len >= 8 && udp_len <= total_len - IHL*4` (strips trailing IP/Ethernet padding beyond `udp_len - 8`). An empty valid datagram (`udp_len == 8`) counts as `stat_udp_pass_cnt` and emits no output beat.
+- Timestamp caveat (v1.1): `udp_ts` carries the `rx_ts` of the latest RX beat contributing to each realigned output word, which can stamp carried-over bytes up to one RX beat late. End-to-end headline latency is therefore measured directly in the testbench from `seq` and the exact cycle the last byte entered `rx_*` so latency is never understated.
 - Cut-through design: IPv4 checksum and header checks complete by beat 5 (byte 42); **Note on truncation**: if a frame ends prematurely *after* payload bytes started streaming, `udp_tlast` is asserted with `udp_tuser_err = 1`, which causes `tf_moldudp64_parser` to discard the incomplete trailing message block and flag `stat_pkt_err_cnt`.
 - Stats (32-bit saturating counters): `stat_rx_pkt_cnt`, `stat_udp_pass_cnt`, `stat_drop_err_cnt`, `stat_drop_eth_cnt`, `stat_drop_ip_cnt`, `stat_drop_csum_cnt`, `stat_drop_frag_cnt`, `stat_drop_udp_cnt`, `stat_drop_len_cnt`.
 
@@ -105,7 +107,7 @@ Parses MoldUDP64 V1.00 header (20 B) and unpacks `Message Count` length-prefixed
   - `cfg_session_id[79:0]` (10 ASCII bytes, MSB first)
   - `cfg_session_lock_en` (if 0, accept & latch first seen session; if 1, enforce `cfg_session_id`)
   - `cfg_seq_init_en`, `cfg_seq_init[63:0]` (optional start sequence; default 1)
-  - `cfg_drop_on_gap` (`0` default: emit gap event & request, advance `expected_seq = pkt_seq + msg_count`, keep parsing while latching `flag_gap_seen`; `1`: drop out-of-order packets until `expected_seq` arrives)
+  - `cfg_drop_on_gap` (`0` default: emit gap event & request, set `expected_seq = pkt_seq` and increment `expected_seq` per emitted message so aborted/truncated tails trigger gap recovery on the next packet, keep parsing while latching `flag_gap_seen`; `1`: drop out-of-order packets until `expected_seq` arrives)
 - Input stream: `udp_*` from `tf_eth_udp_parser`.
 - Output ITCH raw framed stream (one message per `tlast`-delimited frame):
   - `raw_valid`, `raw_ready`, `raw_tdata[63:0]`, `raw_tkeep[7:0]`, `raw_tlast`, `raw_seq[63:0]`, `raw_msg_len[15:0]`, `raw_ts[31:0]` (arrival cycle of the beat carrying this message's **last** byte!).
@@ -123,7 +125,7 @@ Parses MoldUDP64 V1.00 header (20 B) and unpacks `Message Count` length-prefixed
     - `msg_len == 0` or `msg_len > 50` -> flag `stat_bad_len_cnt`, abort remainder of packet cleanly (never emit corrupt msg).
     - Block extends past UDP payload length or `udp_tlast` -> abort incomplete block, `stat_truncated_cnt`.
     - Extra trailing bytes after `msg_count` blocks -> `stat_trailing_byte_cnt` (all complete valid blocks before trailing garbage were delivered).
-    - `udp_tuser_err` asserted -> discard current in-progress message, `stat_pkt_err_cnt`.
+    - `udp_tuser_err` asserted -> discard any message needing a byte of the errored beat (messages already completed in earlier intact beats are kept), ignore Mold header if errored, count `stat_pkt_err_cnt` only (not malformed/truncated/trailing).
     - Session mismatch -> drop packet, `stat_session_err_cnt`.
 - Stats: `stat_pkt_cnt`, `stat_msg_out_cnt`, `stat_hb_cnt`, `stat_eos_cnt`, `stat_gap_cnt`, `stat_dup_pkt_cnt`, `stat_dup_msg_cnt`, `stat_bad_len_cnt`, `stat_truncated_cnt`, `stat_trailing_byte_cnt`, `stat_session_err_cnt`, `stat_malformed_pkt_cnt`, `stat_pkt_err_cnt`, `stat_req_drop_cnt`, plus `expected_seq[63:0]`, `flag_gap_seen`, `flag_eos_seen`.
 
@@ -161,8 +163,8 @@ Filters ITCH messages to `NUM_SYMBOLS = 8` configured symbols using an **8-entry
   - `cfg_sym_name [7:0][63:0]` (8-byte right-space-padded ASCII ticker per slot)
   - `cfg_static_locate_en [7:0]` + `cfg_static_locate [7:0][15:0]` (optional pre-loaded locate codes for tests without `'R'`)
 - Dynamic `'R'` learning: when `dec_msg.kind == ITCH_DIR`, compare `stock_symbol` against enabled `cfg_sym_name[i]`; on match, bind `locate_table[i] <= dec_msg.stock_locate` and `locate_valid[i] <= 1`.
-- Trading state tracking: on `ITCH_TRADE_ACT` (`'H'`) matching slot `i`, update `sym_halted[i] <= (dec_msg.event_code != "T")`. (Note: per spec, symbols start halted only if absent from pre-open spin; initialize `sym_halted = 8'h00` when `cfg_assume_trading_default = 1`, or `8'hFF` if strict pre-open spin required; default `1` for easy synthetic replay, configurable!)
-- System events (`'S'`): forwarded with `cmd_op = CMD_SYS` (on `'C'` End of Messages or `'O'` Start, exposed via `last_sys_event[7:0]`).
+- Trading state tracking: on `ITCH_TRADE_ACT` (`'H'`) matching slot `i` by `stock_locate`, update `sym_halted[i] <= (dec_msg.event_code != "T")`. (Note: per spec, symbols start halted only if absent from pre-open spin; initialize `sym_halted = 8'h00` when `cfg_assume_trading_default = 1`, or `8'hFF` if strict pre-open spin required; default `1` for easy synthetic replay, configurable!)
+- System events (`'S'`): forwarded with `cmd_op = CMD_SYS`, `sym_idx = 0`, `stock_symbol = 0` (on `'C'` End of Messages or `'O'` Start, exposed via `last_sys_event[7:0]`).
 - Output stream: `cmd_valid`, `cmd_ready`, `cmd_msg` (`tf_book_cmd_t`):
   - `op [3:0]`: `CMD_ADD`, `CMD_EXEC`, `CMD_CANCEL`, `CMD_DELETE`, `CMD_REPLACE`, `CMD_SYS`
   - `sym_idx [2:0]`
@@ -250,13 +252,16 @@ Deterministic **L1 Order Book Imbalance** signal generator (no profit claims).
   - `qty = cfg_order_qty`
   - `price = cfg_aggressive ? (buy ? ask0 : bid0) : (buy ? bid0 : ask0)`
 - Output stream: `ord_valid`, `ord_ready`, `ord_req` (`tf_order_req_t`: `sym_idx[2:0]`, `stock_symbol[63:0]`, `side`, `qty[31:0]`, `price[31:0]`, `seq[63:0]`, `rx_ts[31:0]`).
-- Config: `cfg_strat_en`, `cfg_halt_on_degraded`, `cfg_eval_on_any`, `cfg_edge_only`, `cfg_aggressive`, `cfg_imb_num[7:0]`, `cfg_imb_den[7:0]`, `cfg_min_depth[31:0]`, `cfg_max_spread[31:0]`, `cfg_order_qty[31:0]`, `cfg_cooldown_cycles[31:0]`.
+- Config inputs:
+  - `cycle_cnt[31:0]` (shared free-running cycle counter from `tickforge_top`)
+  - `cfg_strat_en`, `cfg_halt_on_degraded`, `cfg_eval_on_any`, `cfg_edge_only`, `cfg_aggressive`, `cfg_imb_num[7:0]`, `cfg_imb_den[7:0]`, `cfg_min_depth[31:0]`, `cfg_max_spread[31:0]`, `cfg_order_qty[31:0]`, `cfg_cooldown_cycles[31:0]`.
 - Stats: `stat_eval_cnt`, `stat_buy_sig_cnt`, `stat_sell_sig_cnt`, `stat_cooldown_skip_cnt`.
 
 ### 4.9 `tf_risk_check` (`rtl/strat/tf_risk_check.sv`)
 Hard pre-trade risk gate (formally verified in SymbiYosys).
 Parameters: `NUM_SYMBOLS = 8`, `RATE_SLOTS = 16` (timestamps stored for exact sliding window!).
 - Config inputs:
+  - `cycle_cnt[31:0]` (shared free-running cycle counter from `tickforge_top`)
   - `cfg_kill_switch` (external active-high kill input)
   - `cfg_kill_clear` (clears latched kill ONLY when `!cfg_kill_switch`)
   - `cfg_max_order_qty[31:0]`
