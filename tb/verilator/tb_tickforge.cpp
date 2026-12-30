@@ -718,10 +718,14 @@ int main(int argc, char** argv) {
                 strat_s2_q.push_back({dut.cycle_cnt + 2, u});
             }
 #endif
-            if (!replay_path.empty() && replay_events.size() < max_events_dump) {
+            if (!replay_path.empty() && replay_events.size() < max_events_dump && u.msg_type != 'S') {
+                std::string sym_clean;
+                for (char ch : unpack_symbol(u.stock_symbol)) {
+                    if (ch >= 0x20 && ch < 0x7F && ch != '"' && ch != '\\') sym_clean.push_back(ch);
+                }
                 std::ostringstream js;
                 js << "{\"kind\":\"book\",\"cyc\":" << dut.cycle_cnt
-                   << ",\"seq\":" << u.seq << ",\"sym\":\"" << unpack_symbol(u.stock_symbol)
+                   << ",\"seq\":" << u.seq << ",\"sym\":\"" << sym_clean
                    << "\",\"type\":\"" << u.msg_type << "\",\"bbo_chg\":" << (u.bbo_changed ? 1 : 0)
                    << ",\"bid\":[";
                 for (int i = 0; i < 5; ++i) {

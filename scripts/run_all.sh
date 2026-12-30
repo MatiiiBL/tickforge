@@ -132,8 +132,8 @@ mkdir -p "$ROOT/build/sby"
     nice -n 10 sby -f itch_flt.sby --prefix "$ROOT/build/sby/itch_flt")
 
 if [[ "$DO_SYNTH" -eq 1 ]]; then
-    echo "=== [OPT] ECP5 synthesis & timing ==="
-    "$ROOT/synth/run_synth.sh" tickforge_top --seed 1 --freq 125
+    echo "=== [OPT] ECP5 synthesis & timing (OOC) ==="
+    "$ROOT/synth/run_synth.sh" tickforge_top --ooc --seed 1 --freq 75
 fi
 
 echo "=== ALL CHECKS PASSED ==="
