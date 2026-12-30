@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.20)
+project(tickforge_model LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+option(TICKFORGE_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+add_library(tickforge_warnings INTERFACE)
+target_compile_options(tickforge_warnings INTERFACE -Wall -Wextra -Wpedantic -Werror)
+if(TICKFORGE_SANITIZE)
+  target_compile_options(tickforge_warnings INTERFACE
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  target_link_options(tickforge_warnings INTERFACE -fsanitize=address,undefined)
+endif()
+
+add_library(tickforge STATIC
+  src/engine.cpp
+  src/eth_udp_parser.cpp
+  src/itch_decoder.cpp
+  src/moldudp64_parser.cpp
+  src/order_book.cpp
+  src/strategy_risk_ouch.cpp
+  src/symbol_filter.cpp)
+target_include_directories(tickforge PUBLIC include)
+target_link_libraries(tickforge PRIVATE tickforge_warnings)
+
+enable_testing()
+
+set(TICKFORGE_TEST_SUITES types itch eth mold filter book strategy risk ouch engine)
+set(TICKFORGE_TEST_SOURCES tests/test_main.cpp)
+foreach(suite IN LISTS TICKFORGE_TEST_SUITES)
+  list(APPEND TICKFORGE_TEST_SOURCES tests/test_${suite}.cpp)
+endforeach()
+add_executable(model_tests ${TICKFORGE_TEST_SOURCES})
+target_link_libraries(model_tests PRIVATE tickforge tickforge_warnings)
+foreach(suite IN LISTS TICKFORGE_TEST_SUITES)
+  add_test(NAME unit_${suite} COMMAND model_tests ${suite})
+endforeach()
