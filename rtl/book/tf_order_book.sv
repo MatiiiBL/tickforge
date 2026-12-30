@@ -1,35 +1,35 @@
 // Tickforge order book: order-ID hash table + banked sorted price levels + Top-K mirror.
 // Contract: docs/architecture.md section 4.7. Structs: rtl/include/tf_types_pkg.sv.
 //
-// One command is in flight at a time. Cycle 0 is the cmd_valid && cmd_ready cycle:
+// One command is in flight at a time. Cycle 0 is the cmd_valid && cmd_ready cycle, r is the
+// last level row that has to be visited (0 .. LEVEL_ROWS-1):
 //
-//   cycle      0       1      2      3        4      5..           last+1    last+2
-//   CMD_ADD    accept  RD     CHK    LVL r0   LVL r1 ..            load upd  bk_valid
-//   E/C/X/D/U  accept  RD     CHK    DEC      CMP    LVL r0 ..     load upd  bk_valid
-//   CMD_SYS    accept  RD                                          load upd  bk_valid
+//   cycle      0       1    2    3       4       5       4+r / 6+r   +1         +2
+//   CMD_ADD    accept  RD   CHK  LVL 0   ...  LVL r      APL         load upd   bk_valid
+//   E/C/X/D/U  accept  RD   CHK  DEC     CMP     LVL 0   APL         load upd   bk_valid
+//   CMD_SYS    accept  RD                                            load upd   bk_valid
 //
-//   LVL visits one row (LEVEL_BANKS ranks) per cycle and stops at the first row after
-//   which nothing below can change. The next command is accepted in the "load upd" cycle.
+//   The next command is accepted in the "load upd" cycle. For LEVEL_ROWS = 4:
 //
-//   (LEVEL_ROWS = 4)      accept -> bk_valid     accept -> next accept
-//   CMD_SYS                      3                        2
-//   miss / symbol mismatch       5                        4
-//   CMD_ADD                      5 (row 0) .. 8           4 .. 7
-//   E/C/X/D/U                    7 (row 0) .. 10          6 .. 9
+//                                accept -> bk_valid     accept -> next accept
+//   CMD_SYS                              3                        2
+//   miss / symbol mismatch               5                        4
+//   CMD_ADD                          6 (r=0) .. 9             5 .. 8
+//   E/C/X/D/U                        8 (r=0) .. 11            7 .. 10
 //
-// Level engine: a row streams through three stages (EBR read, compare, merge). The merge
-// stage applies the removal and the insertion of one command in a single pass, so 'U' costs
-// the same as 'D' and no half-replaced book ever exists, not even internally. For original
-// rank i, rr[i] says "a level above i was removed" and ii[i] says "the new level goes at or
-// above i"; an entry therefore moves by ii - rr, which is -1, 0 or +1 rank.
+// Level engine: one row (LEVEL_BANKS consecutive ranks) per cycle streams through EBR read,
+// compare, select and apply stages, and the pass stops at the first row after which nothing
+// below can change. A pass applies the removal and the insertion of a command together, so
+// 'U' costs the same as 'D' and no half-replaced book ever exists, not even internally. For
+// original rank i, rr[i] says "a level above i was removed" and ii[i] says "the new level
+// goes at or above i"; an entry therefore moves by ii - rr, which is -1, 0 or +1 rank.
 //
 // The result is defined as "remove the old order completely, then insert the new one".
 //
 // RAM hazards: tf_ram_sdp must not read an address in the cycle it is written.
-//   - Order table: writes happen in DEC and in the last LVL cycle; reads happen only in
-//     cycles 0 and 1 of a command, and cycle 0 is never earlier than last LVL + 1.
-//   - Level table: within a pass row r is read 3 cycles before it is written, and the pass
-//     reads each row once. A new pass starts at the earliest one cycle after the last write.
+//   - Order table: read only in cycles 0 and 1 of a command, written only from CMP on.
+//   - Level table: a pass writes row r four cycles after reading it and reads each row once.
+//     The last write is in APL; the next command reads one cycle later at the earliest.
 //   - 'U' whose new reference hashes to the same set as the old one: the set is read again
 //     before the old slot is freed, so excl_q masks the old way in the DEC compare.
 //
@@ -127,12 +127,13 @@ module tf_order_book #(
 
     typedef enum logic [2:0] {
         S_INIT = 3'd0,  // clear sweep over both tables
-        S_IDLE = 3'd1,  // cycle 0: accept, read the order set (Add: also level row 0)
-        S_RD   = 3'd2,  // order set at the EBR output; 'U' reads the set of new_order_ref
-        S_CHK  = 3'd3,  // tag compare on order_ref; not Add: read level row 0
-        S_DEC  = 3'd4,  // reduce/free the old slot; 'U': tag compare on new_order_ref
-        S_CMP  = 3'd5,  // level row 0 in the compare stage
-        S_LVL  = 3'd6   // level row d_row in the merge stage; last cycle writes the new order
+        S_IDLE = 3'd1,  // cycle 0: accept, read the order set and (for Add) level row 0
+        S_RD   = 3'd2,  // 'U' reads the set of new_order_ref; not Add: read bid row 0
+        S_CHK  = 3'd3,  // tag compare on order_ref; not Add: read ask row 0
+        S_DEC  = 3'd4,  // work out the reduction; 'U': tag compare on new_order_ref
+        S_CMP  = 3'd5,  // write the old slot; level row 0 in the compare stage
+        S_LVL  = 3'd6,  // level row d_row in the select stage; first cycle writes the new slot
+        S_APL  = 3'd7   // last level row in the apply stage; rewrites in_levels if needed
     } state_e;
 
     function automatic logic [LVL_AW-1:0] lvl_addr(
@@ -144,6 +145,11 @@ module tf_order_book #(
     state_e state_q;
     logic   fin;       // last cycle of the current command
 
+    // Reset policy: rst clears every control, select, flag and counter register. Payload
+    // registers (table data, operands, bk_upd) are not reset: each is written before a reset
+    // control bit lets it be used, and a net to ~14k more loads costs 15-19 ns on ECP5. The
+    // Top-K mirror is architectural state and is cleared by the init sweep like the tables.
+
     // -------------------------------------------------------------------------
     // Command register and decode
     // -------------------------------------------------------------------------
@@ -151,11 +157,21 @@ module tf_order_book #(
     logic                       out_pend_q;
     logic                       cmd_fire, cmd_in_add;
     logic                       is_add, is_red, is_rep, is_book;
-    logic [NUM_SYMBOLS-1:0]     sym_sel;
+    logic [NUM_SYMBOLS-1:0]     sym_sel;    // one-hot cmd_q.sym_idx, 0 if out of range
 
     assign cmd_ready  = (state_q == S_IDLE) && !(out_pend_q && bk_valid);
     assign cmd_fire   = cmd_valid && cmd_ready;
     assign cmd_in_add = (cmd_msg.op == tf_types_pkg::CMD_ADD);
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            sym_sel <= '0;
+        end else if (cmd_fire) begin
+            for (int i = 0; i < NUM_SYMBOLS; i = i + 1) begin
+                sym_sel[i] <= (cmd_msg.sym_idx == SYM_W'(i));
+            end
+        end
+    end
 
     assign is_add  = (cmd_q.op == tf_types_pkg::CMD_ADD);
     assign is_red  = (cmd_q.op == tf_types_pkg::CMD_EXEC) || (cmd_q.op == tf_types_pkg::CMD_CANCEL);
@@ -195,7 +211,7 @@ module tf_order_book #(
     assign hash_in  = tf_types_pkg::tf_hash_order_ref(cmd_msg.order_ref);
     assign hash_new = tf_types_pkg::tf_hash_order_ref(cmd_q.new_order_ref);
 
-    assign ord_rd_en   = cmd_fire || (state_q == S_RD);
+    assign ord_rd_en   = (state_q == S_IDLE) || (state_q == S_RD);
     assign ord_rd_addr = (state_q == S_RD) ? hash_new[SET_AW-1:0] : hash_in[SET_AW-1:0];
 
     // Tag compare. ref_q is order_ref in S_CHK and, for 'U', new_order_ref in S_DEC.
@@ -235,6 +251,10 @@ module tf_order_book #(
                 assign way_free[w] = !way_occ[w] && (&way_occ[w-1:0]);
             end
 
+            always_ff @(posedge clk) begin
+                set_q[w] <= ord_rd_data[w];
+            end
+
             wire _unused_ok = &{1'b0, ent};  // only valid and order_ref are compared here
         end
     endgenerate
@@ -248,8 +268,10 @@ module tf_order_book #(
     assign hit_ent = hit_bits;
 
     // Old order as found in S_CHK, valid from S_DEC on (not Add).
-    logic        old_hit_q, old_sym_ok_q, old_side_q, old_inlv_q;
+    logic        old_hit_q, old_sym_ok_q, old_inlv_q;
+    logic        old_wr_q;                // S_CMP rewrites the old slot
     logic [31:0] old_px_q, old_sh_q;
+    logic [31:0] old_left_q;              // shares left on the old order, from S_CMP on
     logic        old_ok;
     logic        red_all;    // the old order leaves the table
     logic        red_over;   // executed/cancelled more than was resting
@@ -290,65 +312,77 @@ module tf_order_book #(
     // -------------------------------------------------------------------------
     // Level table: LEVEL_BANKS banks, one row of consecutive ranks per cycle
     // -------------------------------------------------------------------------
-    logic                      lvl_start;
     logic                      lvl_rd_en;
     logic [LVL_AW-1:0]         lvl_rd_addr, lvl_wr_addr;
     logic                      lvl_wr_en;
     logic [NB-1:0][LVL_W-1:0]  lvl_rd_data;
-    logic                      rd_act_q;     // reading rows 1.. of the current pass
+    logic                      rd_act_q;     // reading after cycle 0
+    logic                      rd_side_q;
     logic [ROW_W-1:0]          rd_row_q;
-    logic [ROW_W-1:0]          d_row_q;      // row in the merge stage
+    logic [ROW_W-1:0]          d_row_q;      // row in the select stage
     logic                      d_last;
-    logic                      lvl_act;      // merge stage writes row d_row_q
+    logic                      lvl_act;      // select stage holds a row that will be written
+    logic                      e_act_q;      // apply stage writes row e_row_q
+    logic [ROW_W-1:0]          e_row_q;
 
-    assign lvl_start = (cmd_fire && cmd_in_add) || ((state_q == S_CHK) && !is_add);
-    assign lvl_rd_en = lvl_start || rd_act_q;
-
-    always_comb begin
-        if (state_q == S_IDLE) begin
-            lvl_rd_addr = lvl_addr(cmd_msg.sym_idx, cmd_msg.side, '0);
-        end else if ((state_q == S_CHK) && !is_add) begin
-            lvl_rd_addr = lvl_addr(cmd_q.sym_idx, hit_ent.side, '0);
-        end else begin
-            lvl_rd_addr = lvl_addr(cmd_q.sym_idx, op_side_q, rd_row_q);
-        end
-    end
+    // Only Add knows its side up front. For the others both row 0s are read while the order
+    // is being looked up and c_hold keeps the right one, so no EBR address waits for a tag
+    // compare. Speculative reads have no side effects.
+    assign lvl_rd_en   = (state_q == S_IDLE) || rd_act_q;
+    assign lvl_rd_addr = (state_q == S_IDLE) ? lvl_addr(cmd_msg.sym_idx, cmd_msg.side, '0)
+                                             : lvl_addr(cmd_q.sym_idx, rd_side_q, rd_row_q);
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            rd_act_q <= 1'b0;
-            rd_row_q <= '0;
-        end else if (lvl_start) begin
-            rd_act_q <= (LEVEL_ROWS > 1);
-            rd_row_q <= ROW_W'(1);
-        end else if (fin || (rd_row_q == LAST_ROW)) begin
-            rd_act_q <= 1'b0;
+            rd_act_q  <= 1'b0;
+            rd_side_q <= 1'b0;
+            rd_row_q  <= '0;
+        end else if (state_q == S_IDLE) begin
+            rd_act_q  <= cmd_fire && (!cmd_in_add || (LEVEL_ROWS > 1));
+            rd_side_q <= cmd_in_add && cmd_msg.side;
+            rd_row_q  <= ROW_W'(cmd_in_add);
+        end else if ((state_q == S_RD) && !is_add) begin
+            rd_side_q <= 1'b1;
+        end else if ((state_q == S_CHK) && !is_add) begin
+            rd_act_q  <= (LEVEL_ROWS > 1);
+            rd_side_q <= hit_ent.side;
+            rd_row_q  <= ROW_W'(1);
+        end else if (rd_row_q == LAST_ROW) begin
+            rd_act_q  <= 1'b0;
         end else begin
-            rd_row_q <= rd_row_q + ROW_W'(1);
+            rd_row_q  <= rd_row_q + ROW_W'(1);
         end
     end
 
-    // Compare stage: classify each level of the row and apply in-place quantity changes.
+    // Compare stage: classify each level of the row. Both possible new quantities are computed
+    // for every level so that no adder has to wait for a price compare.
+    logic                     c_hold;     // c_row_q already has row 0 of the bid side
     logic [NB-1:0][LVL_W-1:0] c_row_q;    // registered EBR output
-    logic [NB-1:0][LVL_W-1:0] c_ent;      // level after the in-place change
     logic [NB-1:0]            c_val;      // level exists
     logic [NB-1:0]            c_better;   // strictly better than the new price
     logic [NB-1:0]            c_new;      // new order joins this level
     logic [NB-1:0]            c_old;      // old order leaves/reduces this level
     logic [NB-1:0]            c_kill;     // level loses its last order
-    logic [NB-1:0]            c_ovf;      // quantity saturated
 
-    // Merge stage: the same row one cycle later, while row + 1 is in the compare stage.
-    logic [NB-1:0][LVL_W-1:0] d_ent_q;
-    logic [NB-1:0]            d_val_q, d_better_q, d_new_q, d_old_q, d_kill_q, d_ovf_q;
-    logic [NB-1:0][LVL_W-1:0] d_out;
+    // Select stage: the same row one cycle later, while row + 1 is in the compare stage.
+    // Quantity changes are applied here; how the level moves is decided in parallel.
+    logic [NB-1:0]            d_val_q, d_better_q, d_new_q, d_old_q, d_kill_q;
+    logic [NB-1:0]            d_ovf;      // quantity saturated
+    logic [NB-1:0][LVL_W-1:0] d_ent;      // level after the in-place change
+
+    // Apply stage: the same row another cycle later, while row + 1 is in the select stage.
+    logic [NB-1:0][LVL_W-1:0] e_ent_q;
+    logic [NB-1:0]            e_same_q, e_up_q, e_down_q, e_new_q;
+    logic [NB-1:0][LVL_W-1:0] e_out;
+
+    assign c_hold = (state_q == S_DEC) && !op_side_q;
 
     genvar b;
     generate
         for (b = 0; b < NB; b = b + 1) begin : gen_bank
-            tf_types_pkg::tf_lvl_entry_t cur, upd;
-            logic                        px_lt, px_eq, one_order;
-            logic [32:0]                 sum, dif;
+            tf_types_pkg::tf_lvl_entry_t cur, raw_q, upd;
+            logic                        px_lt, px_eq, one_order, one_q;
+            logic [32:0]                 sum_q, dif_q;   // shares + new, shares - old
 
             tf_ram_sdp #(
                 .WIDTH     (LVL_W),
@@ -358,7 +392,7 @@ module tf_order_book #(
                 .clk     (clk),
                 .wr_en   (lvl_wr_en),
                 .wr_addr (lvl_wr_addr),
-                .wr_data (d_out[b]),
+                .wr_data (e_out[b]),
                 .rd_en   (lvl_rd_en),
                 .rd_addr (lvl_rd_addr),
                 .rd_data (lvl_rd_data[b])
@@ -375,69 +409,69 @@ module tf_order_book #(
             assign c_old[b]    = c_val[b] && op_sub_q && (cur.price == op_old_px_q);
             assign c_kill[b]   = c_old[b] && op_del_q && one_order && !c_new[b];
 
-            assign sum = {1'b0, cur.shares} + op_delta_q;
-            assign dif = {1'b0, cur.shares} - {1'b0, op_old_sh_q};
-
             always_comb begin
-                upd      = cur;
-                c_ovf[b] = 1'b0;
-                if (c_new[b] && c_old[b] && (one_order || dif[32])) begin
+                upd      = raw_q;
+                d_ovf[b] = 1'b0;
+                if (d_new_q[b] && d_old_q[b] && (one_q || dif_q[32])) begin
                     // 'U' at an unchanged price: nothing is left once the old order is gone.
                     upd.shares = op_new_sh_q;
-                end else if (c_new[b]) begin
-                    upd.shares = sum[32] ? 32'hFFFF_FFFF : sum[31:0];
-                    c_ovf[b]   = sum[32];
-                end else if (c_old[b]) begin
-                    upd.shares = dif[32] ? 32'd0 : dif[31:0];
+                end else if (d_new_q[b]) begin
+                    upd.shares = sum_q[32] ? 32'hFFFF_FFFF : sum_q[31:0];
+                    d_ovf[b]   = sum_q[32];
+                end else if (d_old_q[b]) begin
+                    upd.shares = dif_q[32] ? 32'd0 : dif_q[31:0];
                 end
-                if (c_new[b] && !c_old[b]) begin
-                    upd.order_cnt = cur.order_cnt + 16'd1;
-                end else if (c_old[b] && !c_new[b] && op_del_q) begin
-                    upd.order_cnt = cur.order_cnt - 16'd1;
+                if (d_new_q[b] && !d_old_q[b]) begin
+                    upd.order_cnt = raw_q.order_cnt + 16'd1;
+                end else if (d_old_q[b] && !d_new_q[b] && op_del_q) begin
+                    upd.order_cnt = raw_q.order_cnt - 16'd1;
                 end
             end
-            assign c_ent[b] = upd;
+            assign d_ent[b] = upd;
+
+            always_ff @(posedge clk) begin
+                if (!c_hold) begin
+                    c_row_q[b] <= lvl_rd_data[b];
+                end
+                raw_q      <= cur;
+                one_q      <= one_order;
+                sum_q      <= {1'b0, cur.shares} + op_delta_q;
+                dif_q      <= {1'b0, cur.shares} - {1'b0, op_old_sh_q};
+                e_ent_q[b] <= d_ent[b];
+            end
         end
     endgenerate
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            c_row_q    <= '0;
-            d_ent_q    <= '0;
             d_val_q    <= '0;
             d_better_q <= '0;
             d_new_q    <= '0;
             d_old_q    <= '0;
             d_kill_q   <= '0;
-            d_ovf_q    <= '0;
         end else begin
-            c_row_q    <= lvl_rd_data;
-            d_ent_q    <= c_ent;
             d_val_q    <= c_val;
             d_better_q <= c_better;
             d_new_q    <= c_new;
             d_old_q    <= c_old;
             d_kill_q   <= c_kill;
-            d_ovf_q    <= c_ovf;
         end
     end
 
-    // Row-to-row state of the merge stage.
+    // Row-to-row state of the select stage.
     logic             rem_prev_q;     // a level was removed in an earlier row
     logic             ins_prev_q;     // the new level was placed at or before this row's rank 0
     logic             ins_last_q;     // ii of the previous row's last rank
     logic             join_prev_q;    // the new order joined a level in an earlier row
-    logic             placed_prev_q;  // new order joined or placed in an earlier row
     logic             found_prev_q;   // old level found in an earlier row
     logic             down_prev_q;    // the previous row's last level moves into this row
-    logic [LVL_W-1:0] ent_prev_q;
+    logic [LVL_W-1:0] ent_prev_q;     // that level, aligned with the apply stage
 
     // Index NB is rank 0 of the next row, seen through the compare stage.
     logic             nx_val, nx_better, nx_new;
-    logic [LVL_W-1:0] nx_ent;
     logic [NB:0]      rr, ii;
     logic [NB-1:0]    sel_same, sel_up, sel_down, sel_new;
-    logic             join_now, placed_now, found_now, down_now, more;
+    logic             join_now, placed_now, found_now, down_now, more, untracked;
     logic             ins_open;
     tf_types_pkg::tf_lvl_entry_t new_ent;
 
@@ -445,7 +479,6 @@ module tf_order_book #(
     assign nx_val    = !d_last && c_val[0];
     assign nx_better = !d_last && c_better[0];
     assign nx_new    = !d_last && c_new[0];
-    assign nx_ent    = c_ent[0] & {LVL_W{!d_last}};
 
     assign new_ent.order_cnt = 16'd1;
     assign new_ent.price     = op_new_px_q;
@@ -462,6 +495,7 @@ module tf_order_book #(
         for (b = 0; b < NB; b = b + 1) begin : gen_merge
             logic             ii_above;    // ii of the rank above
             logic             down_in;     // the level above moves down into this rank
+            logic             below_ok;    // there is a rank below
             logic [LVL_W-1:0] ent_above, ent_below;
 
             assign rr[b+1] = rem_prev_q || (|d_kill_q[b:0]);
@@ -474,37 +508,63 @@ module tf_order_book #(
             end else begin : gen_above_same_row
                 assign ii_above  = ii[b-1];
                 assign down_in   = ii[b-1] && !rr[b-1] && !d_kill_q[b-1];
-                assign ent_above = d_ent_q[b-1];
+                assign ent_above = e_ent_q[b-1];
             end
             if (b == NB - 1) begin : gen_below_next_row
-                assign ent_below = nx_ent;
+                assign below_ok  = !d_last;
+                assign ent_below = d_ent[0];
             end else begin : gen_below_same_row
-                assign ent_below = d_ent_q[b+1];
+                assign below_ok  = 1'b1;
+                assign ent_below = e_ent_q[b+1];
             end
 
-            // At most one select is active. All are 0 outside a pass, so d_out is 0 during init.
+            // At most one select is active; none means "empty". All are 0 outside a pass, so
+            // the init sweep writes zeros.
             assign sel_same[b] = lvl_act && !d_kill_q[b] && (rr[b] == ii[b]);
-            assign sel_up[b]   = lvl_act && rr[b+1] && !ii[b+1];
+            assign sel_up[b]   = lvl_act && rr[b+1] && !ii[b+1] && below_ok;
             assign sel_down[b] = lvl_act && down_in;
             assign sel_new[b]  = lvl_act && ((ii[b] && !ii_above && !rr[b])
                                           || (ii[b+1] && !ii[b] && rr[b+1]));
 
-            assign d_out[b] = ({LVL_W{sel_same[b]}} & d_ent_q[b])
-                            | ({LVL_W{sel_up[b]}}   & ent_below)
-                            | ({LVL_W{sel_down[b]}} & ent_above)
-                            | ({LVL_W{sel_new[b]}}  & new_ent);
+            assign e_out[b] = ({LVL_W{e_same_q[b]}} & e_ent_q[b])
+                            | ({LVL_W{e_up_q[b]}}   & ent_below)
+                            | ({LVL_W{e_down_q[b]}} & ent_above)
+                            | ({LVL_W{e_new_q[b]}}  & new_ent);
         end
     endgenerate
 
-    assign placed_now = placed_prev_q || join_now || (|sel_new);
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            e_act_q  <= 1'b0;
+            e_row_q  <= '0;
+            e_same_q <= '0;
+            e_up_q   <= '0;
+            e_down_q <= '0;
+            e_new_q  <= '0;
+        end else begin
+            e_act_q  <= lvl_act;
+            e_row_q  <= d_row_q;
+            e_same_q <= sel_same;
+            e_up_q   <= sel_up;
+            e_down_q <= sel_down;
+            e_new_q  <= sel_new;
+        end
+    end
+
+    assign placed_now = join_prev_q || join_now || ii[NB-1];
     assign found_now  = found_prev_q || (|d_old_q);
     assign down_now   = ii[NB-1] && !rr[NB-1] && !d_kill_q[NB-1];
 
-    // Does any row below still have to change (or be searched)?
+    // Does any row below still have to change (or be searched)? This deliberately ignores
+    // nx_better / nx_new to keep price comparators out of the sequencer. The only cost is one
+    // extra, idempotent row when a 'U' puts its new level exactly at the last rank of a row.
     assign more = !d_last && ((op_add_q && !placed_now)
                            || (op_sub_q && !found_now && nx_val)
                            || (down_now && d_val_q[NB-1])
-                           || (rr[NB] && !ii[NB] && nx_val));
+                           || (rr[NB] && !ii[NB-1] && nx_val));
+
+    // Table full, new price worse than every tracked level, and no level was removed.
+    assign untracked = lvl_act && d_last && op_add_q && !placed_now && !rr[NB];
 
     always_ff @(posedge clk) begin
         if (rst || (state_q != S_LVL)) begin
@@ -513,41 +573,45 @@ module tf_order_book #(
             ins_prev_q    <= 1'b0;
             ins_last_q    <= 1'b0;
             join_prev_q   <= 1'b0;
-            placed_prev_q <= 1'b0;
             found_prev_q  <= 1'b0;
             down_prev_q   <= 1'b0;
-            ent_prev_q    <= '0;
         end else begin
             d_row_q       <= d_row_q + ROW_W'(1);
             rem_prev_q    <= rr[NB];
             ins_prev_q    <= ii[NB];
             ins_last_q    <= ii[NB-1];
             join_prev_q   <= join_prev_q || join_now;
-            placed_prev_q <= placed_now;
             found_prev_q  <= found_now;
             down_prev_q   <= down_now;
-            ent_prev_q    <= d_ent_q[NB-1];
         end
     end
 
-    assign lvl_wr_en   = lvl_act || (in_init && (int'(init_cnt_q) < LVL_ADDRS));
+    always_ff @(posedge clk) begin
+        ent_prev_q <= e_ent_q[NB-1];
+    end
+
+    assign lvl_wr_en   = e_act_q || (in_init && (int'(init_cnt_q) < LVL_ADDRS));
     assign lvl_wr_addr = in_init ? LVL_AW'(init_cnt_q)
-                                 : lvl_addr(cmd_q.sym_idx, op_side_q, d_row_q);
+                                 : lvl_addr(cmd_q.sym_idx, op_side_q, e_row_q);
 
     // -------------------------------------------------------------------------
     // Sequencer
     // -------------------------------------------------------------------------
-    logic fin_lvl;
+    logic lvl_first_q;   // first cycle of S_LVL
+    logic untracked_q;   // S_APL: the new order's price level is not in the table
 
-    assign fin_lvl = (state_q == S_LVL) && !(lvl_act && more);
-    assign fin     = fin_lvl
-                  || ((state_q == S_RD) && !is_book)
-                  || ((state_q == S_DEC) && !old_ok);
+    assign fin = (state_q == S_APL)
+              || ((state_q == S_RD) && !is_book)
+              || ((state_q == S_DEC) && !old_ok);
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            state_q <= S_INIT;
+            state_q     <= S_INIT;
+            lvl_first_q <= 1'b0;
+            untracked_q <= 1'b0;
         end else begin
+            untracked_q <= untracked;
+            lvl_first_q <= ((state_q == S_CHK) && is_add) || (state_q == S_CMP);
             case (state_q)
                 S_INIT:  if (init_cnt_q == INIT_W'(INIT_LEN - 1)) state_q <= S_IDLE;
                 S_IDLE:  if (cmd_fire) state_q <= S_RD;
@@ -555,81 +619,79 @@ module tf_order_book #(
                 S_CHK:   state_q <= is_add ? S_LVL : S_DEC;
                 S_DEC:   state_q <= fin ? S_IDLE : S_CMP;
                 S_CMP:   state_q <= S_LVL;
-                S_LVL:   if (fin) state_q <= S_IDLE;
+                S_LVL:   if (!(lvl_act && more)) state_q <= S_APL;
+                S_APL:   state_q <= S_IDLE;
                 default: state_q <= S_INIT;
             endcase
         end
     end
 
+    // Command, lookup and level operands.
+    always_ff @(posedge clk) begin
+        idx_new_q <= hash_new[SET_AW-1:0];
+        if (cmd_fire) begin
+            cmd_q       <= cmd_msg;
+            idx_q       <= hash_in[SET_AW-1:0];
+            ref_q       <= cmd_msg.order_ref;
+            op_new_px_q <= cmd_msg.price;
+            op_new_sh_q <= cmd_msg.shares;
+            op_delta_q  <= {1'b0, cmd_msg.shares};
+        end
+        if (state_q == S_CHK) begin
+            old_px_q <= hit_ent.price;
+            old_sh_q <= hit_ent.shares;
+            if (is_rep) begin
+                ref_q <= cmd_q.new_order_ref;
+            end
+        end
+        if (state_q == S_DEC) begin
+            old_left_q  <= old_sh_q - cmd_q.shares;
+            op_old_px_q <= old_px_q;
+            op_old_sh_q <= red_sh;
+            if (same_px) begin
+                op_delta_q <= {1'b0, cmd_q.shares} - {1'b0, old_sh_q};
+            end
+        end
+    end
+
     always_ff @(posedge clk) begin
         if (rst) begin
-            cmd_q        <= '0;
-            idx_q        <= '0;
-            idx_new_q    <= '0;
-            set_q        <= '0;
-            ref_q        <= '0;
             excl_q       <= 1'b0;
             old_way_q    <= '0;
             old_hit_q    <= 1'b0;
             old_sym_ok_q <= 1'b0;
-            old_side_q   <= 1'b0;
             old_inlv_q   <= 1'b0;
-            old_px_q     <= '0;
-            old_sh_q     <= '0;
+            old_wr_q     <= 1'b0;
             ins_way_q    <= '0;
             ins_coll_q   <= 1'b0;
             op_side_q    <= 1'b0;
             op_add_q     <= 1'b0;
             op_sub_q     <= 1'b0;
             op_del_q     <= 1'b0;
-            op_new_px_q  <= '0;
-            op_new_sh_q  <= '0;
-            op_old_px_q  <= '0;
-            op_old_sh_q  <= '0;
-            op_delta_q   <= '0;
         end else begin
-            set_q     <= ord_rd_data;
-            idx_new_q <= hash_new[SET_AW-1:0];
-
             if (cmd_fire) begin
-                cmd_q       <= cmd_msg;
-                idx_q       <= hash_in[SET_AW-1:0];
-                ref_q       <= cmd_msg.order_ref;
-                excl_q      <= 1'b0;
-                op_side_q   <= cmd_msg.side;
-                op_add_q    <= cmd_in_add;
-                op_sub_q    <= 1'b0;
-                op_del_q    <= 1'b0;
-                op_new_px_q <= cmd_msg.price;
-                op_new_sh_q <= cmd_msg.shares;
-                op_delta_q  <= {1'b0, cmd_msg.shares};
+                excl_q    <= 1'b0;
+                op_side_q <= cmd_msg.side;
+                op_add_q  <= cmd_in_add;
+                op_sub_q  <= 1'b0;
+                op_del_q  <= 1'b0;
             end
 
             if (state_q == S_CHK) begin
-                if (is_rep) begin
-                    ref_q  <= cmd_q.new_order_ref;
-                    excl_q <= (idx_new_q == idx_q);
-                end
+                excl_q <= is_rep && (idx_new_q == idx_q);
                 if (!is_add) begin
                     op_side_q <= hit_ent.side;
                 end
                 old_way_q    <= way_hit;
                 old_hit_q    <= |way_hit;
                 old_sym_ok_q <= (hit_ent.sym_idx == cmd_q.sym_idx);
-                old_side_q   <= hit_ent.side;
                 old_inlv_q   <= hit_ent.in_levels;
-                old_px_q     <= hit_ent.price;
-                old_sh_q     <= hit_ent.shares;
             end
 
             if (state_q == S_DEC) begin
-                op_sub_q    <= old_ok && old_inlv_q && !red_none;
-                op_del_q    <= red_all;
-                op_old_px_q <= old_px_q;
-                op_old_sh_q <= red_sh;
-                if (same_px) begin
-                    op_delta_q <= {1'b0, cmd_q.shares} - {1'b0, old_sh_q};
-                end
+                old_wr_q <= old_ok && !red_none;
+                op_sub_q <= old_ok && old_inlv_q && !red_none;
+                op_del_q <= red_all;
             end
 
             if (((state_q == S_CHK) && is_add) || (state_q == S_DEC)) begin
@@ -640,38 +702,38 @@ module tf_order_book #(
         end
     end
 
-    // Order table writes: init sweep, old order in S_DEC, new order in the last S_LVL cycle.
+    // Order table writes, all driven by registers: init sweep, old slot in S_CMP, new slot in
+    // the first S_LVL cycle (S_APL rewrites it if its price level turned out not to be tracked).
     logic ord_wr_old, ord_wr_new;
 
-    assign ord_wr_old = (state_q == S_DEC) && old_ok && !red_none;
-    assign ord_wr_new = fin_lvl && op_add_q;
+    assign ord_wr_old = (state_q == S_CMP) && old_wr_q;
+    assign ord_wr_new = lvl_first_q && op_add_q;
 
     always_comb begin
-        ord_wr_en   = '0;
-        ord_wr_addr = is_rep ? idx_new_q : idx_q;
-        ord_wr_ent  = '0;
+        ord_wr_en            = '0;
+        ord_wr_addr          = is_rep ? idx_new_q : idx_q;
+        ord_wr_ent           = '0;
+        ord_wr_ent.sym_idx   = cmd_q.sym_idx;
+        ord_wr_ent.side      = op_side_q;
+        ord_wr_ent.order_ref = ref_q;
+        ord_wr_ent.price     = op_new_px_q;
+        ord_wr_ent.shares    = op_new_sh_q;
         if (in_init) begin
             ord_wr_en   = {ORDER_WAYS{int'(init_cnt_q) < ORDER_SETS}};
             ord_wr_addr = SET_AW'(init_cnt_q);
-        end else if (state_q == S_DEC) begin
-            ord_wr_en            = old_way_q & {ORDER_WAYS{ord_wr_old}};
+            ord_wr_ent  = '0;
+        end else if (state_q == S_CMP) begin
+            ord_wr_en            = old_way_q & {ORDER_WAYS{old_wr_q}};
             ord_wr_addr          = idx_q;
-            ord_wr_ent.valid     = !red_all;
-            ord_wr_ent.sym_idx   = cmd_q.sym_idx;
-            ord_wr_ent.side      = old_side_q;
+            ord_wr_ent.valid     = !op_del_q;
             ord_wr_ent.in_levels = old_inlv_q;
             ord_wr_ent.order_ref = cmd_q.order_ref;
             ord_wr_ent.price     = old_px_q;
-            ord_wr_ent.shares    = old_sh_q - cmd_q.shares;
+            ord_wr_ent.shares    = old_left_q;
         end else begin
-            ord_wr_en            = ins_way_q & {ORDER_WAYS{ord_wr_new}};
+            ord_wr_en            = ins_way_q & {ORDER_WAYS{ord_wr_new || untracked_q}};
             ord_wr_ent.valid     = 1'b1;
-            ord_wr_ent.sym_idx   = cmd_q.sym_idx;
-            ord_wr_ent.side      = op_side_q;
-            ord_wr_ent.in_levels = placed_now;
-            ord_wr_ent.order_ref = ref_q;
-            ord_wr_ent.price     = op_new_px_q;
-            ord_wr_ent.shares    = op_new_sh_q;
+            ord_wr_ent.in_levels = !untracked_q;
         end
     end
 
@@ -682,20 +744,19 @@ module tf_order_book #(
     logic [1:0][TOP_K-1:0][LVL_W-1:0]                  snap_d, snap_q;  // before the command
     logic [TOP_K-1:0][LVL_W-1:0]                       top_q;           // rewritten ranks
     logic [TOP_K-1:0]                                  top_we, top_we_q, top_chg;
+    logic [TOP_K-1:0]                                  mir_we_q;        // copy top_q to mir_q
+    logic [NUM_SYMBOLS-1:0][1:0]                       mir_sel_q;
     logic [TOP_K-1:0][LVL_W-1:0]                       top_d;
     logic                                              out_load;
 
-    genvar s, k;
+    genvar k;
     generate
-        for (s = 0; s < NUM_SYMBOLS; s = s + 1) begin : gen_sym
-            assign sym_sel[s] = (cmd_q.sym_idx == SYM_W'(s));
-        end
         for (k = 0; k < TOP_K; k = k + 1) begin : gen_top
             if (k < LEVEL_BANKS * LEVEL_ROWS) begin : gen_tracked
-                assign top_we[k] = lvl_act && (d_row_q == ROW_W'(k / NB));
-                assign top_d[k]  = d_out[k % NB];
+                assign top_we[k] = in_init || (e_act_q && (e_row_q == ROW_W'(k / NB)));
+                assign top_d[k]  = e_out[k % NB];
             end else begin : gen_absent
-                assign top_we[k] = 1'b0;
+                assign top_we[k] = in_init;
                 assign top_d[k]  = '0;
             end
             assign top_chg[k] = top_we_q[k] && (top_q[k] != snap_q[op_side_q][k]);
@@ -709,28 +770,34 @@ module tf_order_book #(
         end
     end
 
+    // The mirror follows top_q by one cycle, which is still before the next command reads it.
+    // During init all ranks of all symbols take e_out, which is 0.
     always_ff @(posedge clk) begin
         if (rst) begin
-            mir_q    <= '0;
-            snap_q   <= '0;
-            top_q    <= '0;
-            top_we_q <= '0;
+            top_we_q  <= '0;
+            mir_we_q  <= '0;
+            mir_sel_q <= '0;
         end else begin
-            if (state_q == S_RD) begin
-                snap_q <= snap_d;
+            top_we_q <= (top_we_q & {TOP_K{!cmd_fire}}) | top_we;
+            mir_we_q <= top_we;
+            for (int i = 0; i < NUM_SYMBOLS; i = i + 1) begin
+                mir_sel_q[i][0] <= in_init || (sym_sel[i] && !op_side_q);
+                mir_sel_q[i][1] <= in_init || (sym_sel[i] &&  op_side_q);
             end
-            if (cmd_fire) begin
-                top_we_q <= '0;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (state_q == S_RD) begin
+            snap_q <= snap_d;
+        end
+        for (int j = 0; j < TOP_K; j = j + 1) begin
+            if (top_we[j]) begin
+                top_q[j] <= top_d[j];
             end
-            for (int j = 0; j < TOP_K; j = j + 1) begin
-                if (top_we[j]) begin
-                    top_q[j]    <= top_d[j];
-                    top_we_q[j] <= 1'b1;
-                    for (int i = 0; i < NUM_SYMBOLS; i = i + 1) begin
-                        if (sym_sel[i] && !op_side_q) mir_q[i][0][j] <= top_d[j];
-                        if (sym_sel[i] &&  op_side_q) mir_q[i][1][j] <= top_d[j];
-                    end
-                end
+            for (int i = 0; i < NUM_SYMBOLS; i = i + 1) begin
+                if (mir_we_q[j] && mir_sel_q[i][0]) mir_q[i][0][j] <= top_q[j];
+                if (mir_we_q[j] && mir_sel_q[i][1]) mir_q[i][1][j] <= top_q[j];
             end
         end
     end
@@ -773,7 +840,6 @@ module tf_order_book #(
         if (rst) begin
             out_pend_q <= 1'b0;
             bk_valid   <= 1'b0;
-            bk_upd     <= '0;
         end else begin
             if (fin) begin
                 out_pend_q <= 1'b1;
@@ -782,11 +848,14 @@ module tf_order_book #(
             end
             if (out_load) begin
                 bk_valid <= 1'b1;
-                bk_upd   <= upd_d;
             end else if (bk_ready) begin
                 bk_valid <= 1'b0;
             end
         end
+    end
+
+    always_ff @(posedge clk) begin
+        if (out_load) bk_upd <= upd_d;
     end
 
     // -------------------------------------------------------------------------
@@ -818,10 +887,10 @@ module tf_order_book #(
     assign ev[EV_ZERO]  = ins_try && ins_zero && is_add;
     assign ev[EV_SYM]   = ((state_q == S_DEC) && old_hit_q && !old_sym_ok_q)
                        || ((state_q == S_CHK) && is_add && !(|sym_sel));
-    assign ev[EV_LOVF]  = lvl_act && d_last && op_add_q && !placed_now;
+    assign ev[EV_LOVF]  = untracked;
     assign ev[EV_EVICT] = lvl_act && d_last && down_now && d_val_q[NB-1];
-    assign ev[EV_LMISS] = lvl_act && fin_lvl && op_sub_q && !found_now;
-    assign ev[EV_QOVF]  = lvl_act && (|d_ovf_q);
+    assign ev[EV_LMISS] = lvl_act && !more && op_sub_q && !found_now;
+    assign ev[EV_QOVF]  = lvl_act && (|d_ovf);
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -875,7 +944,7 @@ module tf_order_book #(
             end
             if (ord_wr_new) begin
                 stat_live_orders <= stat_live_orders + 16'd1;
-            end else if (ord_wr_old && red_all) begin
+            end else if (ord_wr_old && op_del_q) begin
                 stat_live_orders <= stat_live_orders - 16'd1;
             end
             if (stat_live_orders > stat_peak_orders) begin
