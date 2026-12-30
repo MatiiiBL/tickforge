@@ -1,3 +1,4 @@
+# Simulated timing & utilization — not measured on physical hardware
 Target: Lattice ECP5 LFE5U-85F-6BG381C (speed 6, CABGA381, out-of-context)
 Command: yosys synth_ecp5 -top tickforge_top; nextpnr-ecp5 --85k --package CABGA381 --speed 6 --out-of-context --freq 75 --seed 1 --router router1 --timing-allow-fail
 Tools: Yosys 0.72+148, nextpnr-ecp5 0.11.1-254-ga746d13b, Verilator 5.055, SBY v0.72 (bitwuzla)
@@ -10,6 +11,6 @@ TRELLIS_RAMW: 45 / 10455 (0.4%)
 DP16KD: 115 / 208 (55.3%)
 MULT18X18D: 4 / 156 (2.6%)
 
-critical_path[0]: 18.81 ns (logic 5.27 ns, routing 13.02 ns)
+critical_path[0]: 18.81 ns (clk-to-q 0.52 ns, logic 5.27 ns [5.80 ns incl. clk-to-q], routing 13.02 ns)
   from: cycle_cnt_TRELLIS_FF_Q_1
   to:   risk_pass_cnt_TRELLIS_FF_Q_1

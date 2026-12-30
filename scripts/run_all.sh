@@ -18,11 +18,22 @@ REAL_ITCH=""
 DO_SYNTH=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --real-itch) REAL_ITCH="$2"; shift 2 ;;
+        --real-itch) [[ $# -ge 2 ]] || { echo "--real-itch requires a path" >&2; exit 2; }; REAL_ITCH="$2"; shift 2 ;;
         --synth)     DO_SYNTH=1; shift ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ -n "$REAL_ITCH" && ! -f "$REAL_ITCH" ]]; then
+    echo "Error: --real-itch file not found: $REAL_ITCH" >&2
+    exit 2
+fi
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    VL_LDFLAGS=(-Wl,-U,__Z15vl_time_stamp64v,-U,__Z13sc_time_stampv,-U,_vlog_startup_routines)
+else
+    VL_LDFLAGS=(-Wl,--unresolved-symbols=ignore-in-object-files)
+fi
 
 echo "=== [1/5] C++20 reference model ==="
 cmake -S "$ROOT/model" -B "$ROOT/model/build" -G Ninja
@@ -40,7 +51,9 @@ ALL_RTL=("$PKG" "${COMMON[@]}" "${WPB[@]}" "${WPC[@]}" "${WPD[@]}" "${TOPS[@]}")
 
 echo "=== [2/5] Verilator -Wall lint + Yosys check ==="
 nice -n 10 verilator --lint-only -Wall --sv -Wno-UNUSEDPARAM "${ALL_RTL[@]}" --top-module tickforge_top
-nice -n 10 yosys -q -p "read_verilog -sv ${ALL_RTL[*]}; hierarchy -check -top tickforge_top; proc; opt; check -assert"
+YOSYS_READ="read_verilog -sv"
+for f in "${ALL_RTL[@]}"; do YOSYS_READ+=" \"$f\""; done
+nice -n 10 yosys -q -p "$YOSYS_READ; hierarchy -check -top tickforge_top; proc; opt; check -assert"
 
 echo "=== [3/5] Verilator differential tests ==="
 # Generate deterministic synthetic fixtures into build/synth_data (gitignored)
@@ -60,7 +73,7 @@ for spec in "strat:tf_strategy:$ROOT/rtl/strat/tf_strategy.sv" \
     make -C "$ROOT/build/veril_wpd/$dir" -f "V${top}.mk" -j 4 -s
 done
 VINC="$(verilator --getenv VERILATOR_ROOT)/include"
-c++ -std=c++20 -O2 -Wl,-U,__Z15vl_time_stamp64v,-U,__Z13sc_time_stampv,-U,_vlog_startup_routines \
+c++ -std=c++20 -O2 "${VL_LDFLAGS[@]}" \
     -I"$ROOT/model/include" -I"$ROOT/build/veril_wpd/strat" -I"$ROOT/build/veril_wpd/risk" -I"$ROOT/build/veril_wpd/ouch" \
     -I"$VINC" -I"$VINC/vltstd" "$ROOT/tb/verilator/tb_wp_d.cpp" \
     "$ROOT/build/veril_wpd/strat/Vtf_strategy__ALL.a" \
@@ -76,7 +89,7 @@ mkdir -p "$ROOT/build/veril_top"
 nice -n 10 verilator --cc -j 4 -Wall --sv -Wno-UNUSEDPARAM --Mdir "$ROOT/build/veril_top/m1" \
     "$PKG" "${COMMON[@]}" "${WPB[@]}" "${WPC[@]}" "$ROOT/rtl/top/tickforge_m1_top.sv" --top-module tickforge_m1_top
 make -C "$ROOT/build/veril_top/m1" -f Vtickforge_m1_top.mk -j 4 -s
-c++ -std=c++20 -O2 -DTF_MODE_M1 -Wl,-U,__Z15vl_time_stamp64v,-U,__Z13sc_time_stampv,-U,_vlog_startup_routines \
+c++ -std=c++20 -O2 -DTF_MODE_M1 "${VL_LDFLAGS[@]}" \
     -I"$ROOT/model/include" -I"$ROOT/build/veril_top/m1" -I"$VINC" -I"$VINC/vltstd" \
     "$ROOT/tb/verilator/tb_tickforge.cpp" \
     "$ROOT/build/veril_top/m1/Vtickforge_m1_top__ALL.a" \
@@ -86,7 +99,7 @@ c++ -std=c++20 -O2 -DTF_MODE_M1 -Wl,-U,__Z15vl_time_stamp64v,-U,__Z13sc_time_sta
 nice -n 10 verilator --cc -j 4 -Wall --sv -Wno-UNUSEDPARAM --Mdir "$ROOT/build/veril_top/full" \
     "${ALL_RTL[@]}" --top-module tickforge_top
 make -C "$ROOT/build/veril_top/full" -f Vtickforge_top.mk -j 4 -s
-c++ -std=c++20 -O2 -DTF_MODE_FULL -Wl,-U,__Z15vl_time_stamp64v,-U,__Z13sc_time_stampv,-U,_vlog_startup_routines \
+c++ -std=c++20 -O2 -DTF_MODE_FULL "${VL_LDFLAGS[@]}" \
     -I"$ROOT/model/include" -I"$ROOT/build/veril_top/full" -I"$VINC" -I"$VINC/vltstd" \
     "$ROOT/tb/verilator/tb_tickforge.cpp" \
     "$ROOT/build/veril_top/full/Vtickforge_top__ALL.a" \
@@ -101,7 +114,7 @@ echo "--- M2: 8 symbols synthetic ---"
 "$ROOT/build/veril_top/tb_m1" --frames "$SYN/m2.frames.jsonl" --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD --line-rate
 "$ROOT/build/veril_top/tb_m1" --frames "$SYN/m2.frames.jsonl" --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD --backpressure --seed 11
 
-if [[ -n "$REAL_ITCH" && -f "$REAL_ITCH" ]]; then
+if [[ -n "$REAL_ITCH" ]]; then
     echo "--- M2: real NASDAQ ITCH slice (first 1,000,000 msgs) ---"
     gzip -dc "$REAL_ITCH" | "$ROOT/build/veril_top/tb_m1" --itch - --max-msgs 1000000 \
         --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,FB,TSLA,AMD --line-rate
@@ -112,7 +125,7 @@ echo "--- M3: full pipeline uncongested line-rate + replay dump ---"
     --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD --strategy \
     --imb-num 1 --imb-den 2 --min-depth 100 --max-spread 10000 --order-qty 100 \
     --max-order-qty 1000 --max-pos 100000 --price-max 20000000 --max-orders-per-win 16 --rate-window 100 \
-    --line-rate --replay-json "$ROOT/build/replay.json"
+    --line-rate --replay-json "$ROOT/build/replay.json" --max-events-dump 5000
 
 echo "--- M3: full pipeline hostile (all counters & gap requests checked) ---"
 "$ROOT/build/veril_top/tb_full" --frames "$SYN/hostile.frames.jsonl" \

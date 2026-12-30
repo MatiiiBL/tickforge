@@ -61,16 +61,18 @@ The worst critical path (`18.81 ns`: `5.27 ns` logic, `13.02 ns` routing, `0.52 
 
 #### Out-of-Context Per-Module Estimates (1 seed each, indicative only)
 
-| Module | Fmax | LUT4 | FF | EBR | MULT | Notes |
+| Module | Fmax | `TRELLIS_COMB` | FF | EBR | MULT | Notes |
 |---|---:|---:|---:|---:|---:|---|
-| `tf_ouch_encoder` | 204.21 MHz | 396 | 334 | 0 | 0 | 6-beat 47 B encoder |
-| `tf_itch_decoder` | 135.4 MHz | 543 | 1,067 | 0 | 0 | WP B OOC run |
-| `tf_eth_udp_parser` | 115.7 MHz | 995 | 649 | 0 | 0 | WP B OOC run |
-| `tf_strategy` (v4) | 105.20 MHz | 1,562 | 1,245 | 0 | 4 | 3-stage pipelined mult + `cd_active_q` |
-| `tf_symbol_filter` | 99.2 MHz | 2,132 | 772 | 0 | 0 | WP B OOC run |
+| `tf_ouch_encoder` | 204.21 MHz | 396 | 334 | 0 | 0 | `260` logic LUT4, `48` CCU2C |
+| `tf_itch_decoder` | 135.4 MHz | 543 | 1,067 | 0 | 0 | WP B OOC run (report in worktree) |
+| `tf_eth_udp_parser` | 115.7 MHz | 995 | 649 | 0 | 0 | WP B OOC run (report in worktree) |
+| `tf_strategy` (v4) | 105.20 MHz | 1,562 | 1,245 | 0 | 4 | `764` logic LUT4, `353` CCU2C |
+| `tf_symbol_filter` | 99.2 MHz | 2,132 | 772 | 0 | 0 | WP B OOC run (report in worktree) |
 | `tf_moldudp64_parser` | 90.2 MHz | 2,003 | 1,610 | 0 | 0 | WP B OOC run (`45` DPR16X4) |
-| `tf_risk_check` (v5) | 63.86 MHz | 2,986 | 1,636 | 0 | 0 | Pre-read `pos` + O(1) FIFO-head ring |
+| `tf_risk_check` (v5) | 63.86 MHz | 2,986 | 1,636 | 0 | 0 | `2,236` logic LUT4, `327` CCU2C |
 | `tf_order_book` | 54.95 MHz | 17,368 | 20,633 | 112 | 0 | WP C v5 OOC (`v6` cut LSRs 37→5; merged `61f84ec`) |
+
+*(Note: `TRELLIS_COMB` counts logic LUT4 + carry/mux primitives; netlist logic-LUT4 counts are listed in Notes for the locally retained `build/ooc_wpd/` reports.)*
 
 ### End-to-End Simulated Latency & Goal Check
 
@@ -78,13 +80,13 @@ Latency is measured **externally** by `tb/verilator/tb_tickforge.cpp` from `seq`
 
 Uncongested line-rate replay (`m2.frames.jsonl`, 20,000 msgs, 8 symbols, `max_fifo=1`, 683 orders — **simulated, not measured on hardware**):
 
-| Metric | min | p50 | p99 | max | @ 53.15 MHz (`18.82 ns`) |
+| Metric | min | p50 | p99 | max | @ 53.15 MHz (`18.815 ns`) |
 |---|---:|---:|---:|---:|---|
-| `last_in -> first_out` | 23 cyc | 32 cyc | 35 cyc | 35 cyc | **433 / 602 / 658 / 658 ns** |
-| `last_in -> last_out` | 28 cyc | 37 cyc | 40 cyc | 40 cyc | **527 / 696 / 752 / 752 ns** |
+| `last_in -> first_out` | 23 cyc | 32 cyc | 35 cyc | 35 cyc | **433 / 602 / 659 / 659 ns** |
+| `last_in -> last_out` | 28 cyc | 37 cyc | 40 cyc | 40 cyc | **527 / 696 / 753 / 753 ns** |
 
-- **`< 1 us` goal**: **MET (simulated)** — `752 ns` worst-case `last_in -> last_out` at `53.15 MHz` (`248 ns` margin).
-- **`1 Gbit/s` zero-loss line-rate goal**: **NOT MET at `53.15 MHz` for sustained worst-case `'D'` messages.** A 21 B `'D'` message (`19 B` payload + `2 B` Mold length) arrives every `168 ns` at 1 Gbit/s. The order book's worst-case `'D'` initiation interval is `10` cycles (`10 × 18.82 ns = 188.2 ns > 168 ns`), so sustained zero-loss worst-case `'D'` requires **`>= 59.5 MHz`** (`6.4 MHz` faster than achieved). Realistic mixes (`m2`, `12302019` slice) and bursty `'D'` traffic fit cleanly inside the 512-beat RX FIFO.
+- **`< 1 us` goal**: **MET (simulated)** — `753 ns` worst-case `last_in -> last_out` at `53.15 MHz` (`247 ns` margin).
+- **`1 Gbit/s` zero-loss line-rate goal**: **NOT MET at `53.15 MHz` for sustained worst-case `'D'` messages.** A 21 B `'D'` message (`19 B` payload + `2 B` Mold length) arrives every `168 ns` at 1 Gbit/s. The order book's worst-case `'D'` initiation interval is `10` cycles (`10 × 18.815 ns = 188.2 ns > 168 ns`), so sustained zero-loss worst-case `'D'` requires **`>= 59.6 MHz`** (`10 / 168 ns = 59.52 MHz`, `6.4 MHz` faster than achieved). Realistic mixes (`m2`, `12302019` slice) and bursty `'D'` traffic fit cleanly inside the 512-beat RX FIFO.
 
 ### Verification Summary
 
@@ -123,7 +125,8 @@ Open [dashboard/index.html](dashboard/index.html) in a browser and load `build/r
 ## What Was Not Tested / Known Limits
 
 - No physical FPGA board, pin constraints, PLL, Ethernet MAC/PCS, or CDC (single `clk` domain).
-- Only one P&R seed (`seed=1`) was routed for full-chip `tickforge_top`; `u_risk`'s `risk_pass_cnt.CE` path and `tf_order_book` routing (`v8`) are the next timing-closure targets to clear `59.5 MHz`.
+- Only one P&R seed (`seed=1`) was routed for full-chip `tickforge_top`; `u_risk`'s `risk_pass_cnt.CE` path and `tf_order_book` routing (`v8`) are the next timing-closure targets to clear `59.6 MHz`.
+- `synth/run_synth.sh` passes `--timing-allow-fail` by default so `scripts/run_all.sh --synth` reports timing cleanly; pass `--strict-timing` to make missed timing exit non-zero.
 - Formal proofs for `fifo.sby`, `risk.sby`, and `strat_ouch.sby` are bounded BMC (`depth 20/14/20`), not unbounded k-induction. No formal proofs exist for `tf_order_book` or full `tf_moldudp64_parser` packet logic.
 - `scripts/gen_synthetic.py` does not emit mid-beat `rx_tuser_err = 1` frames; packet-level C++ model vs. beat-level RTL error semantics are documented in `model/README.md`.
 - 32-bit counter saturation at `0xFFFF_FFFF` and `UserRefNum` exhaustion at `0xFFFF_FFFE` are implemented but not exercised end-to-end in simulation.

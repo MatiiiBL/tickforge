@@ -23,7 +23,7 @@ Protocol references: [docs/specs.md](specs.md).
 
 ```mermaid
 flowchart LR
-    RX["Eth/IPv4/UDP RX\n64-bit stream\n(125 MHz target)"] --> RXF["tf_fifo_sync\n512 x 76b\n(4 EBRs)"]
+    RX["Eth/IPv4/UDP RX\n64-bit stream\n(125 MHz target)"] --> RXF["tf_fifo_sync\n512 x 106b\n(3 EBRs)"]
     RXF --> ETH["tf_eth_udp_parser\nEth II + IPv4 + UDP\ncsum / len / port"]
     ETH --> MOLD["tf_moldudp64_parser\nSession, seq, gap,\ndup, bad-len, unpack"]
     MOLD -.-> GAP["MoldUDP64 Gap/Req\nsideband stream"]

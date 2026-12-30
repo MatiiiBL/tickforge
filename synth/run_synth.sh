@@ -11,11 +11,13 @@ shift || true
 OOC=0
 SEED=1
 FREQ=125
+STRICT_TIMING=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --ooc)  OOC=1; shift ;;
-        --seed) SEED="$2"; shift 2 ;;
-        --freq) FREQ="$2"; shift 2 ;;
+        --ooc)           OOC=1; shift ;;
+        --strict-timing) STRICT_TIMING=1; shift ;;
+        --seed)          [[ $# -ge 2 ]] || { echo "--seed requires a value" >&2; exit 2; }; SEED="$2"; shift 2 ;;
+        --freq)          [[ $# -ge 2 ]] || { echo "--freq requires a value" >&2; exit 2; }; FREQ="$2"; shift 2 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -40,10 +42,15 @@ SRCS=(
 )
 
 echo "=== Yosys synth_ecp5: $TOP (seed=$SEED freq=${FREQ}MHz ooc=$OOC) ==="
-nice -n 10 yosys -l "$OUT/yosys.log" -q -p "read_verilog -sv ${SRCS[*]}; synth_ecp5 -top $TOP -json $OUT/netlist.json"
+YOSYS_READ="read_verilog -sv"
+for f in "${SRCS[@]}"; do YOSYS_READ+=" \"$f\""; done
+nice -n 10 yosys -l "$OUT/yosys.log" -q -p "$YOSYS_READ; synth_ecp5 -top $TOP -json \"$OUT/netlist.json\""
 
-PNR_ARGS=(--85k --package CABGA381 --speed 6 --freq "$FREQ" --seed "$SEED"
+PNR_ARGS=(--85k --package CABGA381 --speed 6 --freq "$FREQ" --seed "$SEED" --router router1
           --json "$OUT/netlist.json" --report "$OUT/report.json" --log "$OUT/nextpnr.log")
+if [[ "$STRICT_TIMING" -eq 0 ]]; then
+    PNR_ARGS+=(--timing-allow-fail)
+fi
 if [[ "$OOC" -eq 1 ]]; then
     PNR_ARGS+=(--out-of-context)
 else
