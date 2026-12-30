@@ -454,83 +454,195 @@ void test_risk_diff() {
 
 void test_ouch_diff() {
     std::mt19937_64 rng(0x00C450ULL);
-    Vtf_ouch_encoder dut;
-    OuchEncoder model('0', 1);
+    for (char tif : {'0', '3'}) {
+        Vtf_ouch_encoder dut;
+        OuchEncoder model(tif, 1);
 
-    dut.rst = 1;
-    dut.cfg_tif = '0';
-    dut.pass_valid = 0;
-    dut.tx_ready = 1;
-    tick(dut);
-    tick(dut);
-    dut.rst = 0;
-
-    std::vector<uint8_t> cur;
-    std::deque<std::pair<OuchBytes, uint32_t>> expected;
-    int sent = 0, recv = 0;
-
-    for (int step = 0; step < 8000; ++step) {
-        dut.tx_ready = (rng() % 4 != 0);
-        char tif = (step % 2 == 0) ? '0' : '3';
+        dut.rst = 1;
         dut.cfg_tif = static_cast<uint8_t>(tif);
-        OrderReq r{};
-        uint32_t rx_ts = static_cast<uint32_t>(step * 3);
-        bool drive = (sent < 500) && (rng() % 2 == 0);
-        if (drive) {
-            r.sym_idx = static_cast<uint8_t>(rng() % 8);
-            r.stock_symbol = (r.sym_idx & 1) ? pack_symbol("GOOGL") : pack_symbol("AAPL");
-            r.side = (rng() % 2) ? Side::Sell : Side::Buy;
-            r.qty = static_cast<uint32_t>(1 + (rng() % 999999));
-            r.price = static_cast<uint32_t>(1 + (rng() % kOuchMaxPrice));
-            r.seq = static_cast<uint64_t>(sent + 1);
-            pack_order_req(dut.pass_req.data(), 8, r, rx_ts);
-            dut.pass_valid = 1;
-        } else {
-            dut.pass_valid = 0;
-        }
-
-        dut.eval();
-        bool accept = dut.pass_valid && dut.pass_ready;
-        bool tx_fire = dut.tx_valid && dut.tx_ready;
-
-        if (tx_fire) {
-            uint64_t w = dut.tx_tdata;
-            uint8_t k = dut.tx_tkeep;
-            for (int lane = 0; lane < 8; ++lane) {
-                if ((k >> (7 - lane)) & 1) {
-                    cur.push_back(static_cast<uint8_t>((w >> (8 * (7 - lane))) & 0xFF));
-                }
-            }
-            if (dut.tx_tlast) {
-                if (expected.empty()) {
-                    std::cerr << "FAIL ouch: unexpected packet\n";
-                    std::exit(1);
-                }
-                auto [exp_b, exp_ts] = expected.front();
-                expected.pop_front();
-                if (cur.size() != kOuchLen || std::memcmp(cur.data(), exp_b.data(), kOuchLen) != 0 ||
-                    dut.tx_ts != exp_ts) {
-                    std::cerr << "FAIL ouch: byte mismatch on order " << recv << " len=" << cur.size() << "\n";
-                    std::exit(1);
-                }
-                cur.clear();
-                ++recv;
-            }
-        }
-        if (accept) {
-            OuchEncoder tmp(tif, static_cast<uint32_t>(sent + 1));
-            auto b = tmp.encode(r);
-            expected.push_back({*b, rx_ts});
-            ++sent;
-        }
+        dut.pass_valid = 0;
+        dut.tx_ready = 1;
         tick(dut);
-    }
+        tick(dut);
+        dut.rst = 0;
 
-    if (!expected.empty() || recv != sent || dut.stat_tx_order_cnt != static_cast<uint32_t>(sent)) {
-        std::cerr << "FAIL ouch count: sent=" << sent << " recv=" << recv << "\n";
-        std::exit(1);
+        std::vector<uint8_t> cur;
+        std::deque<std::pair<OuchBytes, uint32_t>> expected;
+        int sent = 0, recv = 0;
+
+        for (int step = 0; step < 5000; ++step) {
+            dut.tx_ready = (rng() % 4 != 0);
+            OrderReq r{};
+            uint32_t rx_ts = static_cast<uint32_t>(step * 3);
+            bool drive = (sent < 250) && (rng() % 2 == 0);
+            if (drive) {
+                r.sym_idx = static_cast<uint8_t>(rng() % 8);
+                r.stock_symbol = (r.sym_idx & 1) ? pack_symbol("GOOGL") : pack_symbol("AAPL");
+                r.side = (rng() % 2) ? Side::Sell : Side::Buy;
+                r.qty = static_cast<uint32_t>(1 + (rng() % 999999));
+                r.price = static_cast<uint32_t>(1 + (rng() % kOuchMaxPrice));
+                r.seq = static_cast<uint64_t>(sent + 1);
+                pack_order_req(dut.pass_req.data(), 8, r, rx_ts);
+                dut.pass_valid = 1;
+            } else {
+                dut.pass_valid = 0;
+            }
+
+            dut.eval();
+            bool accept = dut.pass_valid && dut.pass_ready;
+            bool tx_fire = dut.tx_valid && dut.tx_ready;
+
+            if (tx_fire) {
+                uint64_t w = dut.tx_tdata;
+                uint8_t k = dut.tx_tkeep;
+                for (int lane = 0; lane < 8; ++lane) {
+                    if ((k >> (7 - lane)) & 1) {
+                        cur.push_back(static_cast<uint8_t>((w >> (8 * (7 - lane))) & 0xFF));
+                    }
+                }
+                if (dut.tx_tlast) {
+                    if (expected.empty()) {
+                        std::cerr << "FAIL ouch: unexpected packet\n";
+                        std::exit(1);
+                    }
+                    auto [exp_b, exp_ts] = expected.front();
+                    expected.pop_front();
+                    if (cur.size() != kOuchLen || std::memcmp(cur.data(), exp_b.data(), kOuchLen) != 0 ||
+                        dut.tx_ts != exp_ts) {
+                        std::cerr << "FAIL ouch: byte mismatch tif='" << tif << "' order " << recv << "\n";
+                        std::exit(1);
+                    }
+                    cur.clear();
+                    ++recv;
+                }
+            }
+            if (accept) {
+                auto b = model.encode(r);
+                if (!b) {
+                    std::cerr << "FAIL ouch model exhausted unexpectedly\n";
+                    std::exit(1);
+                }
+                expected.push_back({*b, rx_ts});
+                ++sent;
+            }
+            tick(dut);
+        }
+
+        if (!expected.empty() || recv != sent || dut.stat_tx_order_cnt != model.stats().tx_order ||
+            dut.last_user_ref != model.stats().last_user_ref) {
+            std::cerr << "FAIL ouch count: sent=" << sent << " recv=" << recv << "\n";
+            std::exit(1);
+        }
     }
-    std::printf("PASS tf_ouch_encoder diff: %d orders, byte-identical 47 B OUCH 5.0\n", recv);
+    std::printf("PASS tf_ouch_encoder diff: 500 orders (TIF='0' & '3'), persistent encoder, byte-identical 47 B OUCH 5.0\n");
+}
+
+void test_risk_directed_corners() {
+    Vtf_risk_check dut;
+    auto reset_dut = [&](uint32_t max_qty, uint32_t max_pos, uint32_t px_max, bool rate_en,
+                         uint8_t max_per_win, uint32_t win) {
+        dut.rst = 1; dut.cycle_cnt = 100;
+        dut.cfg_kill_switch = 0; dut.cfg_kill_clear = 0;
+        dut.cfg_max_order_qty = max_qty; dut.cfg_max_pos = max_pos;
+        for (int i = 0; i < 8; ++i) { dut.cfg_price_min[i] = 0; dut.cfg_price_max[i] = px_max; }
+        dut.cfg_rate_en = rate_en; dut.cfg_max_orders_per_win = max_per_win;
+        dut.cfg_rate_window_cycles = win;
+        dut.ord_valid = 0; dut.pass_ready = 1;
+        tick(dut); tick(dut); dut.rst = 0;
+    };
+    auto send_one = [&](uint8_t sym, bool sell, uint32_t qty, uint32_t px) -> std::pair<bool, uint8_t> {
+        OrderReq r{sym, pack_symbol("AAPL"), sell ? Side::Sell : Side::Buy, qty, px, 1};
+        pack_order_req(dut.ord_req.data(), 8, r, dut.cycle_cnt);
+        dut.ord_valid = 1;
+        tick(dut);
+        dut.ord_valid = 0;
+        tick(dut);
+        return {dut.pass_valid != 0, dut.rej_valid ? dut.rej_reason : uint8_t{0}};
+    };
+    auto must = [&](bool ok, const char* msg) {
+        if (!ok) { std::cerr << "FAIL directed risk: " << msg << "\n"; std::exit(1); }
+    };
+
+    // OUCH max qty boundary (999,999 vs 1,000,000) and OUCH max price boundary (1,999,999,900 vs +1)
+    reset_dut(0xFFFFFFFFU, 0x80000000U, 0xFFFFFFFFU, false, 16, 100);
+    auto [p1, r1] = send_one(0, false, 999999, 1999999900);
+    must(p1 && r1 == 0, "OUCH exact max qty/px should pass");
+    auto [p2, r2] = send_one(1, false, 1000000, 1000);
+    must(!p2 && (r2 & kRejSize), "qty 1,000,000 must reject REJ_SIZE");
+    auto [p3, r3] = send_one(2, false, 1, 1999999901);
+    must(!p3 && (r3 & kRejPrice), "price 1,999,999,901 must reject REJ_PRICE");
+
+    // cfg_rate_en=1 with cfg_rate_window_cycles=0 must fail closed
+    reset_dut(1000, 10000, 1000000, true, 16, 0);
+    auto [p4, r4] = send_one(0, false, 10, 1000);
+    must(!p4 && (r4 & kRejRate), "rate_en=1 & window=0 must fail closed");
+
+    // cfg_max_orders_per_win=0 must reject all orders
+    reset_dut(1000, 10000, 1000000, true, 0, 100);
+    auto [p5, r5] = send_one(0, false, 10, 1000);
+    must(!p5 && (r5 & kRejRate), "max_orders_per_win=0 must reject REJ_RATE");
+
+    // cfg_rate_en=0 retains NEWEST 16 timestamps when re-enabled (no stale-oldest leak!)
+    reset_dut(1000, 100000, 1000000, false, 16, 500);
+    for (int i = 0; i < 20; ++i) {
+        dut.cycle_cnt = 100 + i;
+        auto [pi, ri] = send_one(0, false, 1, 1000);
+        must(pi && ri == 0, "rate_en=0 burst must pass");
+    }
+    dut.cfg_rate_en = 1;
+    dut.cycle_cnt = 150; // All 16 newest timestamps (112..157 range) are still within 500 cycles!
+    auto [p6, r6] = send_one(0, false, 1, 1000);
+    must(!p6 && (r6 & kRejRate), "re-enabling rate_en after 20 orders must block on newest 16");
+
+    // cfg_max_pos[31]=1 clamps to INT32_MAX rather than wrapping negative
+    reset_dut(999999, 0x80000000U, 1000000, false, 16, 100);
+    auto [p7, r7] = send_one(0, false, 100, 1000);
+    must(p7 && r7 == 0, "cfg_max_pos=0x80000000 must clamp safely to INT32_MAX");
+
+    std::printf("PASS tf_risk_check directed corners (OUCH bounds, fail-closed win=0, max=0, newest-16, pos clamp)\n");
+}
+
+void test_strategy_directed_modes() {
+    Vtf_strategy dut;
+    auto reset_strat = [&](bool en, bool halt_deg, bool eval_any, bool edge_only, bool aggr) {
+        dut.rst = 1; dut.cycle_cnt = 0;
+        dut.cfg_strat_en = en; dut.cfg_halt_on_degraded = halt_deg;
+        dut.cfg_eval_on_any = eval_any; dut.cfg_edge_only = edge_only;
+        dut.cfg_aggressive = aggr;
+        dut.cfg_imb_num = 1; dut.cfg_imb_den = 2;
+        dut.cfg_min_depth = 100; dut.cfg_max_spread = 500;
+        dut.cfg_order_qty = 50; dut.cfg_cooldown_cycles = 0;
+        dut.bk_valid = 0; dut.ord_ready = 1;
+        tick(dut); tick(dut); dut.rst = 0;
+    };
+    auto send_u = [&](bool bbo_chg, bool deg, uint32_t bid_px, uint32_t ask_px,
+                      uint32_t bid_q, uint32_t ask_q) -> std::pair<bool, uint32_t> {
+        BookUpdate u{};
+        u.sym_idx = 0; u.stock_symbol = pack_symbol("AAPL"); u.bbo_changed = bbo_chg;
+        u.book_degraded = deg;
+        u.top.bid[0] = {true, bid_px, bid_q, 1};
+        u.top.ask[0] = {true, ask_px, ask_q, 1};
+        pack_book_update(dut.bk_upd.data(), 31, u, 1);
+        dut.bk_valid = 1; tick(dut); dut.bk_valid = 0;
+        tick(dut); tick(dut);
+        uint32_t ts = 0;
+        OrderReq r = unpack_order_req(dut.ord_req.data(), ts);
+        return {dut.ord_valid != 0, r.price};
+    };
+    auto must = [&](bool ok, const char* msg) {
+        if (!ok) { std::cerr << "FAIL directed strat: " << msg << "\n"; std::exit(1); }
+    };
+
+    reset_strat(false, true, false, true, true);
+    must(!send_u(true, false, 1000, 1100, 500, 100).first, "strat_en=0 must emit nothing");
+
+    reset_strat(true, false, true, false, false);
+    auto [s1, px1] = send_u(false, true, 1000, 1100, 500, 100);
+    must(s1 && px1 == 1000, "eval_any+!halt_deg+passive must emit at bid price");
+    auto [s2, px2] = send_u(false, true, 1000, 1100, 500, 100);
+    must(s2 && px2 == 1000, "edge_only=0 must re-fire on repeat signal");
+
+    std::printf("PASS tf_strategy directed modes (en=0, eval_any, !halt_deg, !edge_only, passive px)\n");
 }
 
 }  // namespace
@@ -540,5 +652,7 @@ int main(int argc, char** argv) {
     test_strategy_diff();
     test_risk_diff();
     test_ouch_diff();
+    test_risk_directed_corners();
+    test_strategy_directed_modes();
     return 0;
 }

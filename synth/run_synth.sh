@@ -51,7 +51,8 @@ else
 fi
 
 echo "=== nextpnr-ecp5 ==="
-nice -n 10 nextpnr-ecp5 "${PNR_ARGS[@]}" || true
+PNR_RC=0
+nice -n 10 nextpnr-ecp5 "${PNR_ARGS[@]}" || PNR_RC=$?
 
 if [[ -f "$OUT/report.json" ]]; then
     python3 - "$OUT/report.json" "$TOP" <<'PY'
@@ -70,3 +71,4 @@ if cp:
     print(f"  critical_path_ns: {sum(s.get('delay', 0) for s in cp[0].get('path', [])):.2f}")
 PY
 fi
+exit "$PNR_RC"

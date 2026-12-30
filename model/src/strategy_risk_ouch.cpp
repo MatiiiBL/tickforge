@@ -94,7 +94,8 @@ std::uint8_t RiskCheck::check(const OrderReq& req, std::uint64_t cycle) {
     const auto in_window = std::count_if(emitted_.begin(), emitted_.end(), [&](const auto& emitted) {
         return emitted && cycle - *emitted < config_.rate_window_cycles;
     });
-    reject_if(config_.rate_en && (config_.max_orders_per_win == 0 || in_window >= config_.max_orders_per_win),
+    reject_if(config_.rate_en && (config_.rate_window_cycles == 0 || config_.max_orders_per_win == 0 ||
+                                  in_window >= config_.max_orders_per_win),
               kRejRate, stats_.rej_rate);
 
     if (reason != 0) {

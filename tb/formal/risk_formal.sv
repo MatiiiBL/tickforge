@@ -142,7 +142,7 @@ module risk_formal (
     logic signed [34:0] pos0_ext, pos1_ext, lim_ext;
     assign pos0_ext = {{3{pos[0][31]}}, pos[0]};
     assign pos1_ext = {{3{pos[1][31]}}, pos[1]};
-    assign lim_ext  = {3'b000, cfg_max_pos};
+    assign lim_ext  = {3'b000, cfg_max_pos[31] ? 32'h7FFF_FFFF : cfg_max_pos};
 
     always_ff @(posedge clk) begin
         if (f_past_valid && $past(rst)) begin
@@ -164,11 +164,10 @@ module risk_formal (
             if ($past(!cfg_kill_switch && kill_latched && !cfg_kill_clear)) assert (kill_latched);
         end
 
-        // Global invariant: signed positions stay strictly inside [-cfg_max_pos, +cfg_max_pos].
+        // Global invariant: signed positions stay strictly inside [-eff_max_pos, +eff_max_pos].
         if (!rst) begin
             assert (pos0_ext <= lim_ext && pos0_ext >= -lim_ext);
             assert (pos1_ext <= lim_ext && pos1_ext >= -lim_ext);
-            assert (stat_pass_cnt >= 32'd0);
         end
 
         // Every newly committed pass_req must have passed all 5 hard checks on its commit cycle.
@@ -182,6 +181,7 @@ module risk_formal (
             assert (pass_req.price >= cfg_price_min[pass_req.sym_idx[0]]);
             assert (pass_req.price <= cfg_price_max[pass_req.sym_idx[0]]);
             if (cfg_rate_en) begin
+                assert (cfg_rate_window_cycles != 32'd0);
                 assert (cfg_max_orders_per_win != 3'd0);
                 assert (prev_in_win < cfg_max_orders_per_win);
             end

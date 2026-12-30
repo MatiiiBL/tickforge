@@ -99,19 +99,26 @@ echo "--- M1: 1 symbol synthetic (line-rate & backpressure) ---"
 
 echo "--- M2: 8 symbols synthetic ---"
 "$ROOT/build/veril_top/tb_m1" --frames "$SYN/m2.frames.jsonl" --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD --line-rate
+"$ROOT/build/veril_top/tb_m1" --frames "$SYN/m2.frames.jsonl" --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD --backpressure --seed 11
 
 if [[ -n "$REAL_ITCH" && -f "$REAL_ITCH" ]]; then
-    echo "--- M2: real NASDAQ ITCH slice (first 250,000 msgs) ---"
-    gzip -dc "$REAL_ITCH" | "$ROOT/build/veril_top/tb_m1" --itch - --max-msgs 250000 \
+    echo "--- M2: real NASDAQ ITCH slice (first 1,000,000 msgs) ---"
+    gzip -dc "$REAL_ITCH" | "$ROOT/build/veril_top/tb_m1" --itch - --max-msgs 1000000 \
         --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,FB,TSLA,AMD --line-rate
 fi
 
-echo "--- M3: full pipeline synthetic + hostile + replay dump ---"
+echo "--- M3: full pipeline uncongested line-rate + replay dump ---"
+"$ROOT/build/veril_top/tb_full" --frames "$SYN/m2.frames.jsonl" \
+    --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD --strategy \
+    --imb-num 1 --imb-den 2 --min-depth 100 --max-spread 10000 --order-qty 100 \
+    --max-order-qty 1000 --max-pos 100000 --price-max 20000000 --max-orders-per-win 16 --rate-window 100 \
+    --line-rate --replay-json "$ROOT/build/replay.json"
+
+echo "--- M3: full pipeline hostile (all counters & gap requests checked) ---"
 "$ROOT/build/veril_top/tb_full" --frames "$SYN/hostile.frames.jsonl" \
     --symbols AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD --strategy \
     --imb-num 1 --imb-den 2 --min-depth 10000 --max-spread 1000 --order-qty 100 \
-    --max-pos 300 --price-max 5000000 --max-orders-per-win 2 --rate-window 125000 \
-    --replay-json "$ROOT/build/replay.json" --skip-stats-check
+    --max-pos 300 --price-max 5000000 --max-orders-per-win 2 --rate-window 125000
 
 echo "=== [4/5] cocotb tests ==="
 "$ROOT/.venv/bin/python" "$ROOT/tb/cocotb/run_cocotb.py" --suite all

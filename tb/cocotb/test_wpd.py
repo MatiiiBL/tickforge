@@ -90,6 +90,14 @@ async def test_ouch_encoder_backpressure(dut):
         if dut.tx_valid.value == 1 and dut.tx_ready.value == 1:
             word = int(dut.tx_tdata.value)
             keep = int(dut.tx_tkeep.value)
+            ord_meta = orders[len(got)]
+            assert int(dut.tx_seq.value) == ord_meta[5], f"tx_seq mismatch"
+            assert int(dut.tx_ts.value) == ord_meta[6], f"tx_ts mismatch"
+            beat_idx = len(cur) // 8
+            if beat_idx < 5:
+                assert keep == 0xFF and dut.tx_tlast.value == 0
+            else:
+                assert keep == 0xFE and dut.tx_tlast.value == 1
             for lane in range(8):
                 if (keep >> (7 - lane)) & 1:
                     cur.append((word >> (8 * (7 - lane))) & 0xFF)

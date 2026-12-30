@@ -107,6 +107,14 @@ module strat_ouch_formal (
             if (beat_idx == 3'd0) begin
                 assert (tx_tdata[63:56] == 8'h4F); // 'O'
                 assert (tx_user_ref > prev_ref);
+                assert (tx_tdata[55:24] == tx_user_ref);
+                assert (tx_tdata[23:16] == 8'h42 || tx_tdata[23:16] == 8'h53); // 'B' / 'S'
+            end
+            if (beat_idx == 3'd3) begin
+                assert (tx_tdata[39:0] == 40'h5950_4E4E_54); // 'Y','P','N','N','T'
+            end
+            if (beat_idx == 3'd4) begin
+                assert (tx_tdata[63:24] == 40'h4630_3030_30); // 'F','0','0','0','0'
             end
             if (beat_idx < 3'd5) begin
                 assert (!tx_tlast && tx_tkeep == 8'hFF);
@@ -117,6 +125,7 @@ module strat_ouch_formal (
         end
         if (!rst) begin
             cover (tx_valid && tx_tlast && tx_ready);
+            cover (tx_valid && tx_tlast && tx_ready && tx_user_ref == 32'd2);
         end
     end
 endmodule

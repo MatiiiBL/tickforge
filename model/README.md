@@ -75,7 +75,7 @@ differs will show up as a mismatch:
 7. `'H'` matches a slot by `stock_locate`, matching `tf_symbol_filter`. When `'R'` or `'H'` matches,
    it counts as neither passed nor filtered.
 8. A static locate is a reset value; a later `'R'` rebinds it.
-9. Every `'S'` is forwarded and produces one update for slot 0 with `stock_symbol = 0` and both change flags clear.
+9. Every `'S'` is forwarded and produces one update for slot 0 with `stock_symbol = 0`, `sym_halted = 0`, and both change flags clear.
 
 **Order book**
 
@@ -93,9 +93,9 @@ differs will show up as a mismatch:
 
 15. The cooldown does not apply before a symbol's first order. An edge suppressed by the cooldown is not retried.
 16. `stat_buy_sig_cnt` and `stat_sell_sig_cnt` count emitted orders.
-17. `cfg_rate_window_cycles = 0` with the rate check on counts no past orders, as the formula reads, so
-    it limits nothing unless `cfg_max_orders_per_win` is 0.
-18. `UserRefNum` `0xFFFFFFFF` is never sent.
+17. `cfg_rate_window_cycles = 0` with `cfg_rate_en = 1` fails closed and rejects all orders, matching `tf_risk_check`.
+18. `UserRefNum` `0xFFFFFFFF` is never sent. In RTL, `flag_ref_exhausted` latches when `0xFFFFFFFE` is accepted; in the C++ model, on the next call.
+19. Note: `tf_symbol_filter` treats `cfg_static_locate_en[i] = 1` as permanently overriding `'R'` (and binds/halts all matching slots if duplicate names/locates are configured); the C++ model lets `'R'` overwrite a static locate and picks the lowest slot index. Unique configured symbols with `'R'` learning match identically.
 
 Not modelled: cycle timing, `rx_ts`, backpressure, `stat_req_drop_cnt` and `init_done`. Cooldown and rate
 checks need a clock, so the CLI uses ITCH timestamp / `--clock-ns`. Counters are 64 bits wide here; the

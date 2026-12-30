@@ -67,6 +67,8 @@ TEST(filter, trading_state) {
         CHECK(!send(filter, itch_action("AAPL    ", 1, state)));
         CHECK(send(filter, itch_add(1, 'B', 1, 1))->sym_halted);
         CHECK_EQ(filter.stats().halted, 0b01);
+        const auto sys_cmd = send(filter, itch('S', 0));
+        CHECK(sys_cmd && !sys_cmd->sym_halted && sys_cmd->stock_symbol == 0);
         send(filter, itch_action("AAPL    ", 1, 'T'));
         CHECK(!send(filter, itch_add(1, 'B', 1, 1))->sym_halted);
     }

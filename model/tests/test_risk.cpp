@@ -85,6 +85,10 @@ TEST(risk, sliding_rate_window) {
     CHECK_EQ(RiskCheck(config).check(order(B, 1), 0), kRejRate);
 
     config.max_orders_per_win = 16;
+    config.rate_window_cycles = 0;
+    CHECK_EQ(RiskCheck(config).check(order(B, 1), 0), kRejRate);  // Fail closed when rate_en && window == 0.
+    config.rate_window_cycles = 100;
+
     RiskCheck full(config);
     for (int i = 0; i < 16; ++i) CHECK_EQ(full.check(order(B, 1), 10), 0);
     CHECK_EQ(full.check(order(B, 1), 10), kRejRate);

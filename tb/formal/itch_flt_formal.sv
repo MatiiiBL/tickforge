@@ -63,5 +63,10 @@ module itch_flt_formal (
                 assert (cmd_msg == $past(cmd_msg));
             end
         end
+        if (!rst) begin
+            cover (dec_valid && dec_ready);
+            cover (cmd_valid && cmd_ready);
+            cover (f2 != 32'd0); // 'R' directory bind observed
+        end
     end
 endmodule

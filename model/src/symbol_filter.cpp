@@ -89,7 +89,7 @@ std::optional<BookCmd> SymbolFilter::process(const ItchMsg& msg) {
     cmd.op = op_of(msg.kind);
     cmd.sym_idx = static_cast<std::uint8_t>(slot);
     cmd.side = msg.side;
-    cmd.sym_halted = halted(slot);
+    cmd.sym_halted = (msg.kind == ItchKind::Sys) ? false : halted(slot);
     cmd.msg_type = msg.msg_type;
     cmd.order_ref = msg.order_ref;
     cmd.new_order_ref = msg.new_order_ref;

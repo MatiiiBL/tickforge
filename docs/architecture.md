@@ -247,7 +247,7 @@ Deterministic **L1 Order Book Imbalance** signal generator (no profit claims).
   7. **Buy**: `bid0 > ask0` and `({1'b0, bid0 - ask0} * cfg_imb_den) >= (total * cfg_imb_num)`
      **Sell**: `ask0 > bid0` and `({1'b0, ask0 - bid0} * cfg_imb_den) >= (total * cfg_imb_num)`
   8. Edge-trigger (when `cfg_edge_only`): fires only when `side_sig` transitions from `NONE` (or opposite side) to `BUY`/`SELL`.
-  9. Per-symbol cooldown: `cycle_cnt - last_fire_cycle[sym] >= cfg_cooldown_cycles` (disabled if `cfg_cooldown_cycles == 0`).
+  9. Per-symbol cooldown: `cfg_cooldown_cycles` elapsed since the symbol's last fire (implemented via a per-symbol decrementing counter `cd_left_q` + `cd_active_q`, immune to 32-bit `cycle_cnt` wraparound; disabled if `cfg_cooldown_cycles == 0`). Note: takes effect using the `cfg_cooldown_cycles` value active when the symbol fired.
 - Order parameters:
   - `qty = cfg_order_qty`
   - `price = cfg_aggressive ? (buy ? ask0 : bid0) : (buy ? bid0 : ask0)`
@@ -268,7 +268,7 @@ Parameters: `NUM_SYMBOLS = 8`, `RATE_SLOTS = 16` (timestamps stored for exact sl
   - `cfg_max_pos[31:0]` (symmetric per-symbol `[-cfg_max_pos, +cfg_max_pos]`, signed conservative exposure)
   - `cfg_price_min[7:0][31:0]`, `cfg_price_max[7:0][31:0]` (per-symbol price band; also enforces `0 < price <= 32'd2_000_000_000`)
   - `cfg_max_orders_per_win[$clog2(RATE_SLOTS+1)-1:0]` (0..`RATE_SLOTS`; `0` blocks all orders)
-  - `cfg_rate_window_cycles[31:0]` (sliding window length in clock cycles; `0` disables rate limit? No: safer to fail-closed or treat `0` window as disabled only when `cfg_rate_en == 0`! Explicit `cfg_rate_en`!)
+  - `cfg_rate_window_cycles[31:0]` (sliding window length in clock cycles, must be `< 2^31`; if `cfg_rate_en == 1 && cfg_rate_window_cycles == 0`, fails closed by rejecting all orders)
   - `cfg_rate_en`
 - Exact 5 checks (bitmask `reason[4:0]`):
   - `[0]` `REJ_KILL`: `cfg_kill_switch || kill_latched`
@@ -280,7 +280,7 @@ Parameters: `NUM_SYMBOLS = 8`, `RATE_SLOTS = 16` (timestamps stored for exact sl
 - Input stream: `ord_valid`, `ord_ready`, `ord_req` (`tf_order_req_t`).
 - Output stream: `pass_valid`, `pass_ready`, `pass_req` (`tf_order_req_t`).
 - Reject event (non-blocking sideband): `rej_valid`, `rej_reason[4:0]`, `rej_seq[63:0]`, `rej_sym[2:0]`.
-- Position update: occurs strictly on `pass_valid && pass_ready` (conservative open-loop full-fill assumption, documented clearly).
+- Position update: occurs atomically when a passing order commits into the output register (`do_pass`, never double-counted under `pass_ready` backpressure; conservative open-loop full-fill assumption, documented clearly). Note: `cfg_max_pos` is clamped at `32'h7FFF_FFFF` (`INT32_MAX`).
 - Outputs/stats: `kill_latched`, `pos[7:0][31:0]` (signed), `stat_pass_cnt`, `stat_reject_cnt`, `stat_rej_kill_cnt`, `stat_rej_size_cnt`, `stat_rej_pos_cnt`, `stat_rej_price_cnt`, `stat_rej_rate_cnt`.
 
 ### 4.10 `tf_ouch_encoder` (`rtl/ouch/tf_ouch_encoder.sv`)
@@ -288,7 +288,7 @@ Encodes `tf_order_req_t` into exact 47-byte OUCH 5.0 Enter Order (`'O'`) per [do
 - Config inputs: `cfg_tif[7:0]` (default `8'h30` = `'0'` Day; `'3'` = IOC).
 - Input stream: `pass_valid`, `pass_ready`, `pass_req` (`tf_order_req_t`).
 - Output stream: `tx_valid`, `tx_ready`, `tx_tdata[63:0]`, `tx_tkeep[7:0]`, `tx_tlast`, `tx_ts[31:0]` (`rx_ts` carried through!), `tx_user_ref[31:0]`, `tx_seq[63:0]`.
-- `UserRefNum`: starts at `1`, increments by `1` on each accepted order. If `UserRefNum == 32'hFFFF_FFFF`, latches `flag_ref_exhausted = 1` and stops emitting (never wraps to 0 or reuses a day-unique ref!).
+- `UserRefNum`: starts at `1`, increments by `1` on each accepted order. When `0xFFFF_FFFE` is accepted, `flag_ref_exhausted` latches `1` and `pass_ready` drops to `0`, so `0xFFFF_FFFF` is never emitted and the counter never wraps.
 - `ClOrdID`: 14 ASCII bytes = `"TF"` + 12 uppercase hex chars (`{16'h0, user_ref_num}` formatted as 12 hex digits `'0'..'9','A'..'F'`).
 - Output beat schedule: 6 beats (`47 B`: beats `0..4` have `tkeep = 8'hFF`, beat `5` has `tkeep = 8'hFE`, `tlast = 1`).
 - Stats: `stat_tx_order_cnt`, `last_user_ref[31:0]`, `flag_ref_exhausted`.
@@ -330,7 +330,7 @@ Measured from the cycle `rx_valid && rx_ready` accepts the beat containing the *
 | `tf_itch_decoder` (collect + decode) | 2 | 2 | Last beat closes frame, 1-cycle decode |
 | `tf_symbol_filter` (CAM lookup) | 1 | 1 | Registered output |
 | `tf_order_book` (hash + level update + Top-5) | 5 | 14 | Fast path Top-5; `'U'` or rank-63 shift worst case |
-| `tf_strategy` (cross-mult + reg) | 2 | 2 | 1-cycle DSP/LUT mult + reg |
+| `tf_strategy` (3-stage pipelined mult + reg) | 3 | 3 | Registered multiply breaks DSP->cmp path |
 | `tf_risk_check` (5 checks + commit) | 2 | 2 | 1-cycle check + 1-cycle reg |
 | `tf_ouch_encoder` (`first beat` / `last beat`) | 1 / 6 | 1 / 6 | 47 B = 6 beats @ 64-bit |
 | **Total (`last_in -> first_out`)** | **17 cycles** | **28 cycles** | |

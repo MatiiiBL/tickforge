@@ -53,6 +53,9 @@ async def test_fifo_random_backpressure(dut):
 
         await RisingEdge(dut.clk)
 
+        assert int(dut.count.value) == len(model), f"count {int(dut.count.value)} != model {len(model)}"
+        assert int(dut.almost_full.value) == (1 if len(model) >= depth - 4 else 0)
+
         if prev_hold:
             assert dut.out_valid.value == 1, "FIFO dropped out_valid under backpressure"
             assert int(dut.out_data.value) == prev_data, "FIFO changed out_data under backpressure"

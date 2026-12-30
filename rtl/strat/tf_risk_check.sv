@@ -154,7 +154,8 @@ module tf_risk_check #(
     assign r_size    = s1_rej_size_q;
     assign r_pos     = (next_pos > lim_ext) || (next_pos < -lim_ext);
     assign r_price   = s1_rej_price_q;
-    assign r_rate    = cfg_rate_en && ((cfg_max_orders_per_win == '0) || (eff_rate_cnt >= cfg_max_orders_per_win));
+    assign r_rate    = cfg_rate_en
+                     && (!win_nonzero || (cfg_max_orders_per_win == '0) || (eff_rate_cnt >= cfg_max_orders_per_win));
 
     assign reason[tf_types_pkg::TF_REJ_KILL_BIT]  = r_kill;
     assign reason[tf_types_pkg::TF_REJ_SIZE_BIT]  = r_size;
@@ -165,9 +166,11 @@ module tf_risk_check #(
     assign s2_step   = s1_valid_q && s2_ready;
     assign do_pass   = s2_step && (reason == 5'd0);
     assign do_rej    = s2_step && (reason != 5'd0);
-    assign rate_push = do_pass && win_nonzero
-                     && ((rate_cnt_q < RATE_W'(RATE_SLOTS)) || oldest_expired);
-    assign rate_pop  = oldest_expired;
+    // Track newest RATE_SLOTS timestamps even when cfg_rate_en == 0 (overwrite oldest on full ring).
+    logic rate_overwrite;
+    assign rate_push      = do_pass && win_nonzero;
+    assign rate_overwrite = rate_push && !oldest_expired && (rate_cnt_q == RATE_W'(RATE_SLOTS));
+    assign rate_pop       = oldest_expired || rate_overwrite;
 
     always_ff @(posedge clk) begin
         if (rst) begin

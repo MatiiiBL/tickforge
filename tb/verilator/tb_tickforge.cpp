@@ -1,9 +1,11 @@
 // End-to-end Verilator differential harness for tickforge_m1_top and tickforge_top.
-// Compares RTL output after every single book update and every emitted OUCH 5.0 order
-// against the C++20 reference model (libtickforge.a).
+// Compares RTL output after every single book update, every MoldUDP64 gap request, every risk
+// rejection, every emitted 47-byte OUCH 5.0 Enter Order, and every module counter against the
+// C++20 reference model (libtickforge.a).
 //
-// Measures exact headline wire-beat latency externally from seq -> last-byte RX cycle,
-// never relying solely on internal rx_ts (which can stamp carried-over words one RX beat late).
+// Also asserts valid/ready payload stability on req_*, bk_*, and tx_*, and measures exact
+// headline wire-beat latency externally from seq -> last-byte RX cycle (never relying solely on
+// internal rx_ts, which can stamp carried-over words up to one RX beat late).
 //
 // Build with -DTF_MODE_M1 for tickforge_m1_top, or -DTF_MODE_FULL for tickforge_top.
 #include <algorithm>
@@ -14,11 +16,11 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -64,6 +66,14 @@ void set_bytes_be(uint32_t* words, int nbytes, const uint8_t* data) {
     for (int i = 0; i < nbytes; ++i) {
         set_bits(words, (nbytes - 1 - i) * 8, data[i], 8);
     }
+}
+
+std::array<uint8_t, 10> get_bytes_be10(const uint32_t* words) {
+    std::array<uint8_t, 10> out{};
+    for (int i = 0; i < 10; ++i) {
+        out[i] = static_cast<uint8_t>(get_bits(words, (9 - i) * 8, 8));
+    }
+    return out;
 }
 
 BookUpdate unpack_book_update(const uint32_t* src, uint32_t& rx_ts) {
@@ -125,7 +135,7 @@ std::vector<uint8_t> build_eth_mold_frame(const std::array<uint8_t, 10>& session
     frame[14] = 0x45;
     frame[16] = static_cast<uint8_t>(ip_len >> 8); frame[17] = static_cast<uint8_t>(ip_len & 0xFF);
     frame[18] = static_cast<uint8_t>(pkt_id >> 8); frame[19] = static_cast<uint8_t>(pkt_id & 0xFF);
-    frame[20] = 0x40; // DF
+    frame[20] = 0x40;
     frame[22] = 1; frame[23] = 17;
     frame[26] = 192; frame[27] = 0; frame[28] = 2; frame[29] = 1;
     frame[30] = 233; frame[31] = 252; frame[32] = 0; frame[33] = 1;
@@ -153,7 +163,6 @@ std::vector<uint8_t> hex_to_bytes(const std::string& hex) {
     return out;
 }
 
-// Minimal extractor for "hex":"..." and "err":0/1 from gen_synthetic.py frames.jsonl lines.
 bool parse_frame_jsonl_line(const std::string& line, std::vector<uint8_t>& frame, bool& err) {
     auto hp = line.find("\"hex\":\"");
     if (hp == std::string::npos) return false;
@@ -179,18 +188,15 @@ std::vector<std::string> split_csv(const std::string& s) {
 struct FrameItem {
     std::vector<uint8_t> bytes;
     bool err = false;
-    // Map byte offset within frame -> seq of message ending on that byte
     std::vector<std::pair<size_t, uint64_t>> msg_ends;
 };
 
 void annotate_msg_ends(FrameItem& fi) {
     const auto& f = fi.bytes;
-    if (f.size() < 42) return;
-    if (f[12] != 0x08 || f[13] != 0x00) return;
+    if (f.size() < 42 || f[12] != 0x08 || f[13] != 0x00) return;
     uint8_t ver = f[14] >> 4;
     size_t ihl = (f[14] & 0x0F) * 4;
-    if (ver != 4 || ihl < 20 || f.size() < 14 + ihl + 8) return;
-    if (f[23] != 17) return;
+    if (ver != 4 || ihl < 20 || f.size() < 14 + ihl + 8 || f[23] != 17) return;
     size_t udp_off = 14 + ihl;
     size_t udp_len = (size_t(f[udp_off + 4]) << 8) | f[udp_off + 5];
     size_t pay_off = udp_off + 8;
@@ -236,18 +242,14 @@ void check_book_eq(const BookUpdate& rtl, const BookUpdate& mod, uint64_t idx) {
                   << " bbo_chg=" << rtl.bbo_changed << "/" << mod.bbo_changed
                   << " top5_chg=" << rtl.top5_changed << "/" << mod.top5_changed
                   << " deg=" << rtl.book_degraded << "/" << mod.book_degraded << "\n";
-        for (int i = 0; i < 5; ++i) {
-            std::cerr << "  L" << i << " bid rtl(" << rtl.top.bid[i].valid << ","
-                      << rtl.top.bid[i].price << "," << rtl.top.bid[i].qty << "," << rtl.top.bid[i].order_cnt
-                      << ") mod(" << mod.top.bid[i].valid << ","
-                      << mod.top.bid[i].price << "," << mod.top.bid[i].qty << "," << mod.top.bid[i].order_cnt
-                      << ") | ask rtl(" << rtl.top.ask[i].valid << ","
-                      << rtl.top.ask[i].price << "," << rtl.top.ask[i].qty << "," << rtl.top.ask[i].order_cnt
-                      << ") mod(" << mod.top.ask[i].valid << ","
-                      << mod.top.ask[i].price << "," << mod.top.ask[i].qty << "," << mod.top.ask[i].order_cnt
-                      << ")\n";
-        }
         std::exit(1);
+    }
+}
+
+void check_eq_u64(const char* name, uint64_t rtl, uint64_t mod, int& errs) {
+    if (rtl != mod) {
+        std::cerr << "  FAIL stat " << name << ": rtl=" << rtl << " mod=" << mod << "\n";
+        ++errs;
     }
 }
 
@@ -292,15 +294,13 @@ int main(int argc, char** argv) {
     bool backpressure = false;
     bool line_rate = false;
     bool enable_strat = false;
-    bool check_orders = true;
+    bool skip_stats_check = false;
     size_t max_msgs = 0;
     size_t max_events_dump = 2000;
     uint32_t order_sets = 2048, order_ways = 4, level_depth = 64;
     uint32_t imb_num = 1, imb_den = 2, min_depth = 10000, max_spread = 1000, order_qty = 100;
     uint32_t max_order_qty = 1000, max_pos = 300, price_max = 5000000, max_orders_win = 2, rate_win = 125000;
     uint32_t cooldown = 0;
-    bool rate_en = true;
-    bool skip_stats_check = false;
     uint32_t seed = 1;
 
     for (int i = 1; i < argc; ++i) {
@@ -332,7 +332,6 @@ int main(int argc, char** argv) {
         else if (a == "--rate-window") rate_win = std::stoul(next());
         else if (a == "--cooldown") cooldown = std::stoul(next());
         else if (a == "--seed") seed = std::stoul(next());
-        else if (a == "--no-order-check") check_orders = false;
         else if (a == "--skip-stats-check") skip_stats_check = true;
     }
 
@@ -341,7 +340,6 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Load session frames (or stream from ITCH file/stdin into MoldUDP64 frames of <= 1400 B).
     std::array<uint8_t, 10> session{};
     std::memcpy(session.data(), "TICKFORGE1", 10);
 
@@ -382,30 +380,28 @@ int main(int argc, char** argv) {
     rcfg.max_pos = max_pos;
     rcfg.price_min.fill(0);
     rcfg.price_max.fill(price_max);
-    rcfg.rate_en = rate_en;
+    rcfg.rate_en = true;
     rcfg.max_orders_per_win = static_cast<uint8_t>(max_orders_win);
     rcfg.rate_window_cycles = rate_win;
     RiskCheck risk_m(rcfg);
 
     OuchEncoder ouch_m('0', 1);
 
-    // Build expected book updates queue & expected gap requests.
     std::deque<BookUpdate> exp_updates;
-    std::deque<std::tuple<uint64_t, uint16_t>> exp_reqs;
+    std::deque<GapRequest> exp_reqs;
     std::vector<FrameItem> frames;
 
     auto process_frame_model = [&](const FrameItem& fi) {
         auto udp = eth_m.parse(fi.bytes, fi.err);
         if (!udp) return;
         auto mres = mold_m.parse(udp->data, udp->err);
-        if (mres.request) exp_reqs.push_back({mres.request->seq, mres.request->count});
+        if (mres.request) exp_reqs.push_back(*mres.request);
         for (const auto& raw : mres.messages) {
             auto im = dec_m.decode(raw.data, raw.seq);
             if (!im) continue;
             auto cmd = flt_m.process(*im);
             if (!cmd) continue;
-            auto upd = bk_m.process(*cmd);
-            exp_updates.push_back(upd);
+            exp_updates.push_back(bk_m.process(*cmd));
         }
     };
 
@@ -508,7 +504,7 @@ int main(int argc, char** argv) {
         dut.cfg_price_min[i] = 0;
         dut.cfg_price_max[i] = price_max;
     }
-    dut.cfg_rate_en = rate_en;
+    dut.cfg_rate_en = 1;
     dut.cfg_max_orders_per_win = max_orders_win;
     dut.cfg_rate_window_cycles = rate_win;
     dut.cfg_tif = '0';
@@ -518,7 +514,6 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 4; ++i) tick(dut);
     dut.rst = 0;
 
-    // Wait for order book init sweep to finish.
     int init_cycles = 0;
     while (!dut.bk_init_done) {
         tick(dut);
@@ -529,10 +524,10 @@ int main(int argc, char** argv) {
     }
 
     std::mt19937_64 rng(seed);
-    size_t fidx = 0, byte_off = 0;
-    uint64_t bk_seen = 0, ouch_seen = 0, req_seen = 0;
-    int line_wait = 0;
-    int drain_cycles = 0;
+    size_t fidx = 0, byte_off = 0, model_fidx = 0;
+    uint64_t bk_seen = 0, ouch_seen = 0, req_seen = 0, rej_seen = 0;
+    int line_wait = 0, drain_cycles = 0;
+    uint32_t rx_beats_sent = 0, max_fifo_cnt = 0;
 
     std::unordered_map<uint64_t, uint32_t> rx_last_byte_cyc;
     std::vector<uint32_t> bk_lats, ouch_lat_first, ouch_lat_last;
@@ -541,15 +536,25 @@ int main(int argc, char** argv) {
     uint32_t cur_ouch_first_cyc = 0;
     bool in_ouch_pkt = false;
 
-    uint32_t rx_beats_sent = 0;
-    uint32_t max_fifo_cnt = 0;
+    // Downstream WP D expected queues (scheduled at exact RTL evaluation cycles when tx_ready == 1)
+    std::deque<std::pair<uint64_t, BookUpdate>> strat_s1_q, strat_s2_q;
+    std::deque<std::pair<uint64_t, OrderReq>> risk_s1_q;
+    std::deque<std::tuple<uint8_t, uint64_t, uint8_t>> exp_rejs;
+    std::deque<std::tuple<OuchBytes, uint64_t, uint32_t>> exp_ouch;
+    uint32_t ouch_next_accept_cyc = 0;
 
-    // For real ITCH streaming directly, keep exp_updates populated as frames are sent.
-    size_t model_fidx = 0;
+    // Handshake stability trackers
+    bool prev_req_hold = false;
+    std::tuple<std::array<uint8_t, 10>, uint64_t, uint16_t> prev_req_sig{};
+#ifdef TF_MODE_M1
+    bool prev_bk_hold = false;
+    std::array<uint32_t, 31> prev_bk_sig{};
+#else
+    bool prev_tx_hold = false;
+    std::tuple<uint64_t, uint8_t, bool, uint32_t, uint32_t, uint64_t> prev_tx_sig{};
+#endif
 
-    // Stream all frames and drain.
     while (true) {
-        // Keep model fed slightly ahead of RX completion so exp_updates is ready immediately.
         while (model_fidx < frames.size() && model_fidx <= fidx + 2) {
             process_frame_model(frames[model_fidx++]);
         }
@@ -566,8 +571,7 @@ int main(int argc, char** argv) {
         bool drive = false;
         uint64_t w = 0;
         uint8_t keep = 0;
-        bool last = false;
-        bool err = false;
+        bool last = false, err = false;
         size_t chunk = 0;
 
         if (fidx < frames.size()) {
@@ -593,28 +597,71 @@ int main(int argc, char** argv) {
         dut.rx_tuser_err = err;
         dut.eval();
 
+        // Check valid/ready stability invariants
+        auto cur_req_sig = std::make_tuple(get_bytes_be10(dut.req_session.data()), dut.req_seq, dut.req_count);
+        if (prev_req_hold) {
+            if (!dut.req_valid || cur_req_sig != prev_req_sig) {
+                std::cerr << "FAIL: req_* valid/ready stability violated at cycle " << dut.cycle_cnt << "\n";
+                return 1;
+            }
+        }
+        prev_req_hold = (dut.req_valid && !dut.req_ready);
+        prev_req_sig = cur_req_sig;
+
+#ifdef TF_MODE_M1
+        std::array<uint32_t, 31> cur_bk_sig{};
+        std::memcpy(cur_bk_sig.data(), dut.bk_upd.data(), sizeof(cur_bk_sig));
+        if (prev_bk_hold && (!dut.bk_valid || cur_bk_sig != prev_bk_sig)) {
+            std::cerr << "FAIL: bk_* valid/ready stability violated at cycle " << dut.cycle_cnt << "\n";
+            return 1;
+        }
+        prev_bk_hold = (dut.bk_valid && !dut.bk_ready);
+        prev_bk_sig = cur_bk_sig;
+#else
+        auto cur_tx_sig = std::make_tuple(dut.tx_tdata, dut.tx_tkeep, static_cast<bool>(dut.tx_tlast),
+                                          dut.tx_ts, dut.tx_user_ref, dut.tx_seq);
+        if (prev_tx_hold && (!dut.tx_valid || cur_tx_sig != prev_tx_sig)) {
+            std::cerr << "FAIL: tx_* valid/ready stability violated at cycle " << dut.cycle_cnt << "\n";
+            return 1;
+        }
+        prev_tx_hold = (dut.tx_valid && !dut.tx_ready);
+        prev_tx_sig = cur_tx_sig;
+#endif
+
         if (line_rate && line_wait > 0) --line_wait;
         max_fifo_cnt = std::max<uint32_t>(max_fifo_cnt, dut.rx_fifo_count);
 
         if (dut.rx_valid && dut.rx_ready) {
             ++rx_beats_sent;
-            if (line_rate) line_wait = 7; // 1 beat every 8 cycles = 1 byte/cycle @ 125 MHz
+            if (line_rate) line_wait = 7;
             const auto& fi = frames[fidx];
-            for (const auto& [end_off, seq] : fi.msg_ends) {
-                if (end_off >= byte_off && end_off < byte_off + chunk) {
-                    rx_last_byte_cyc[seq] = dut.cycle_cnt;
+            if (!fi.err) {
+                for (const auto& [end_off, seq] : fi.msg_ends) {
+                    if (end_off >= byte_off && end_off < byte_off + chunk) {
+                        rx_last_byte_cyc.try_emplace(seq, dut.cycle_cnt);
+                    }
                 }
             }
             byte_off += chunk;
-            if (last) {
-                byte_off = 0;
-                ++fidx;
-            }
+            if (last) { byte_off = 0; ++fidx; }
         }
 
+        // Exact MoldUDP64 gap request check (session, seq, count)
         if (dut.req_valid && dut.req_ready) {
             ++req_seen;
-            if (!exp_reqs.empty()) exp_reqs.pop_front();
+            if (exp_reqs.empty()) {
+                std::cerr << "FAIL: unexpected RTL gap request seq=" << dut.req_seq
+                          << " count=" << dut.req_count << "\n";
+                return 1;
+            }
+            const GapRequest& er = exp_reqs.front();
+            auto gs = get_bytes_be10(dut.req_session.data());
+            if (gs != er.session || dut.req_seq != er.seq || dut.req_count != er.count) {
+                std::cerr << "FAIL gap request mismatch: rtl(seq=" << dut.req_seq << " cnt=" << dut.req_count
+                          << ") mod(seq=" << er.seq << " cnt=" << er.count << ")\n";
+                return 1;
+            }
+            exp_reqs.pop_front();
         }
 
 #ifdef TF_MODE_M1
@@ -623,7 +670,34 @@ int main(int argc, char** argv) {
 #else
         bool bk_fire = dut.mon_bk_valid;
         const auto& bk_raw = dut.mon_bk_upd;
+
+        // Run Strategy/Risk/OUCH reference model on exact scheduled evaluation cycles (when !backpressure)
+        if (!backpressure && enable_strat) {
+            while (!risk_s1_q.empty() && risk_s1_q.front().first <= dut.cycle_cnt &&
+                   dut.cycle_cnt >= ouch_next_accept_cyc) {
+                OrderReq rr = risk_s1_q.front().second;
+                risk_s1_q.pop_front();
+                uint8_t rsn = risk_m.check(rr, dut.cycle_cnt);
+                if (rsn == 0) {
+                    auto bytes = ouch_m.encode(rr);
+                    if (bytes) {
+                        exp_ouch.push_back({*bytes, rr.seq, ouch_m.stats().last_user_ref});
+                        ouch_next_accept_cyc = dut.cycle_cnt + 6;
+                    }
+                } else {
+                    exp_rejs.push_back({rsn, rr.seq, rr.sym_idx});
+                }
+            }
+            while (!strat_s2_q.empty() && strat_s2_q.front().first <= dut.cycle_cnt) {
+                BookUpdate su = strat_s2_q.front().second;
+                strat_s2_q.pop_front();
+                if (auto req = strat_m.evaluate(su, dut.cycle_cnt)) {
+                    risk_s1_q.push_back({dut.cycle_cnt + 2, *req});
+                }
+            }
+        }
 #endif
+
         if (bk_fire) {
             uint32_t rtl_rx_ts = 0;
             BookUpdate u = unpack_book_update(bk_raw.data(), rtl_rx_ts);
@@ -637,9 +711,13 @@ int main(int argc, char** argv) {
             check_book_eq(u, mod, bk_seen);
             ++bk_seen;
             if (auto it = rx_last_byte_cyc.find(u.seq); it != rx_last_byte_cyc.end()) {
-                uint32_t l = dut.cycle_cnt - it->second;
-                bk_lats.push_back(l);
+                bk_lats.push_back(dut.cycle_cnt - it->second);
             }
+#ifndef TF_MODE_M1
+            if (!backpressure && enable_strat && (u.bbo_changed || scfg.eval_on_any)) {
+                strat_s2_q.push_back({dut.cycle_cnt + 2, u});
+            }
+#endif
             if (!replay_path.empty() && replay_events.size() < max_events_dump) {
                 std::ostringstream js;
                 js << "{\"kind\":\"book\",\"cyc\":" << dut.cycle_cnt
@@ -663,6 +741,25 @@ int main(int argc, char** argv) {
         }
 
 #ifndef TF_MODE_M1
+        if (dut.rej_valid) {
+            ++rej_seen;
+            if (!backpressure && enable_strat) {
+                if (exp_rejs.empty()) {
+                    std::cerr << "FAIL: unexpected RTL risk reject seq=" << dut.rej_seq
+                              << " rsn=" << int(dut.rej_reason) << "\n";
+                    return 1;
+                }
+                auto [ersn, eseq, esym] = exp_rejs.front();
+                exp_rejs.pop_front();
+                if (dut.rej_reason != ersn || dut.rej_seq != eseq || dut.rej_sym != esym) {
+                    std::cerr << "FAIL risk reject mismatch: rtl(seq=" << dut.rej_seq << " rsn=" << int(dut.rej_reason)
+                              << " sym=" << int(dut.rej_sym) << ") mod(seq=" << eseq << " rsn=" << int(ersn)
+                              << " sym=" << int(esym) << ")\n";
+                    return 1;
+                }
+            }
+        }
+
         if (dut.tx_valid && dut.tx_ready) {
             if (!in_ouch_pkt) {
                 cur_ouch_first_cyc = dut.cycle_cnt;
@@ -676,12 +773,26 @@ int main(int argc, char** argv) {
                 }
             }
             if (dut.tx_tlast) {
-                if (cur_ouch.size() != kOuchLen || cur_ouch[0] != 'O' ||
-                    cur_ouch[45] != 0 || cur_ouch[46] != 0) {
-                    std::cerr << "FAIL: malformed OUCH 5.0 packet len=" << cur_ouch.size() << "\n";
+                if (cur_ouch.size() != kOuchLen) {
+                    std::cerr << "FAIL: OUCH 5.0 packet len=" << cur_ouch.size() << "\n";
                     return 1;
                 }
                 uint64_t seq = dut.tx_seq;
+                if (!backpressure && enable_strat) {
+                    if (exp_ouch.empty()) {
+                        std::cerr << "FAIL: unexpected RTL OUCH order seq=" << seq
+                                  << " ref=" << dut.tx_user_ref << "\n";
+                        return 1;
+                    }
+                    auto [eb, eseq, eref] = exp_ouch.front();
+                    exp_ouch.pop_front();
+                    if (std::memcmp(cur_ouch.data(), eb.data(), kOuchLen) != 0 ||
+                        seq != eseq || dut.tx_user_ref != eref) {
+                        std::cerr << "FAIL OUCH byte-level mismatch on order #" << ouch_seen
+                                  << " seq=" << seq << "/" << eseq << " ref=" << dut.tx_user_ref << "/" << eref << "\n";
+                        return 1;
+                    }
+                }
                 uint32_t lf = 0, ll = 0;
                 if (auto it = rx_last_byte_cyc.find(seq); it != rx_last_byte_cyc.end()) {
                     lf = cur_ouch_first_cyc - it->second;
@@ -716,9 +827,18 @@ int main(int argc, char** argv) {
 
         if (fidx >= frames.size()) {
             ++drain_cycles;
-            if (exp_updates.empty() && drain_cycles > 200) break;
+            bool down_empty = true;
+#ifndef TF_MODE_M1
+            down_empty = strat_s2_q.empty() && risk_s1_q.empty() && exp_ouch.empty() && exp_rejs.empty();
+#endif
+            if (exp_updates.empty() && exp_reqs.empty() && down_empty && drain_cycles > 200) break;
             if (drain_cycles > 50000) {
-                std::cerr << "FAIL: timed out waiting for " << exp_updates.size() << " remaining updates\n";
+                std::cerr << "FAIL: timed out draining (bk=" << exp_updates.size()
+                          << " req=" << exp_reqs.size()
+#ifndef TF_MODE_M1
+                          << " ouch=" << exp_ouch.size() << " rej=" << exp_rejs.size()
+#endif
+                          << ")\n";
                 return 1;
             }
         }
@@ -727,52 +847,120 @@ int main(int argc, char** argv) {
     auto stats_str = [](std::vector<uint32_t> v) -> std::string {
         if (v.empty()) return "none";
         std::sort(v.begin(), v.end());
-        auto pct = [&](double p) {
-            size_t idx = std::min(v.size() - 1, static_cast<size_t>(p * v.size()));
-            return v[idx];
-        };
+        auto pct = [&](double p) { return v[std::min(v.size() - 1, static_cast<size_t>(p * v.size()))]; };
         std::ostringstream os;
         os << "min=" << v.front() << " p50=" << pct(0.50) << " p99=" << pct(0.99) << " max=" << v.back();
         return os.str();
     };
 
+    int errs = 0;
     if (!skip_stats_check) {
-        if (dut.eth_rx_pkt_cnt != eth_m.stats().rx_pkt ||
-            dut.eth_udp_pass_cnt != eth_m.stats().udp_pass ||
-            dut.dec_decoded_cnt != dec_m.stats().decoded ||
-            dut.bk_cmd_cnt != bk_m.stats().cmd ||
-            dut.bk_live_orders != bk_m.stats().live_orders ||
-            dut.bk_peak_orders != bk_m.stats().peak_orders ||
-            dut.bk_table_full_cnt != bk_m.stats().table_full ||
-            dut.bk_order_miss_cnt != bk_m.stats().order_miss ||
-            dut.bk_level_overflow_cnt != bk_m.stats().level_overflow ||
-            dut.bk_level_evict_cnt != bk_m.stats().level_evict) {
-            std::cerr << "FAIL stats mismatch:\n"
-                      << "  eth_rx: rtl=" << dut.eth_rx_pkt_cnt << " mod=" << eth_m.stats().rx_pkt << "\n"
-                      << "  eth_pass: rtl=" << dut.eth_udp_pass_cnt << " mod=" << eth_m.stats().udp_pass << "\n"
-                      << "  dec: rtl=" << dut.dec_decoded_cnt << " mod=" << dec_m.stats().decoded << "\n"
-                      << "  bk_cmd: rtl=" << dut.bk_cmd_cnt << " mod=" << bk_m.stats().cmd << "\n"
-                      << "  live: rtl=" << dut.bk_live_orders << " mod=" << bk_m.stats().live_orders << "\n"
-                      << "  peak: rtl=" << dut.bk_peak_orders << " mod=" << bk_m.stats().peak_orders << "\n"
-                      << "  full: rtl=" << dut.bk_table_full_cnt << " mod=" << bk_m.stats().table_full << "\n"
-                      << "  miss: rtl=" << dut.bk_order_miss_cnt << " mod=" << bk_m.stats().order_miss << "\n"
-                      << "  lvl_ovf: rtl=" << dut.bk_level_overflow_cnt << " mod=" << bk_m.stats().level_overflow << "\n"
-                      << "  lvl_ev: rtl=" << dut.bk_level_evict_cnt << " mod=" << bk_m.stats().level_evict << "\n";
+        // Eth/UDP
+        check_eq_u64("eth_rx_pkt_cnt", dut.eth_rx_pkt_cnt, eth_m.stats().rx_pkt, errs);
+        check_eq_u64("eth_udp_pass_cnt", dut.eth_udp_pass_cnt, eth_m.stats().udp_pass, errs);
+        check_eq_u64("eth_drop_err_cnt", dut.eth_drop_err_cnt, eth_m.stats().drop_err, errs);
+        check_eq_u64("eth_drop_eth_cnt", dut.eth_drop_eth_cnt, eth_m.stats().drop_eth, errs);
+        check_eq_u64("eth_drop_ip_cnt", dut.eth_drop_ip_cnt, eth_m.stats().drop_ip, errs);
+        check_eq_u64("eth_drop_csum_cnt", dut.eth_drop_csum_cnt, eth_m.stats().drop_csum, errs);
+        check_eq_u64("eth_drop_frag_cnt", dut.eth_drop_frag_cnt, eth_m.stats().drop_frag, errs);
+        check_eq_u64("eth_drop_udp_cnt", dut.eth_drop_udp_cnt, eth_m.stats().drop_udp, errs);
+        check_eq_u64("eth_drop_len_cnt", dut.eth_drop_len_cnt, eth_m.stats().drop_len, errs);
+        // MoldUDP64
+        check_eq_u64("mold_pkt_cnt", dut.mold_pkt_cnt, mold_m.stats().pkt, errs);
+        check_eq_u64("mold_msg_out_cnt", dut.mold_msg_out_cnt, mold_m.stats().msg_out, errs);
+        check_eq_u64("mold_hb_cnt", dut.mold_hb_cnt, mold_m.stats().hb, errs);
+        check_eq_u64("mold_eos_cnt", dut.mold_eos_cnt, mold_m.stats().eos, errs);
+        check_eq_u64("mold_gap_cnt", dut.mold_gap_cnt, mold_m.stats().gap, errs);
+        check_eq_u64("mold_dup_pkt_cnt", dut.mold_dup_pkt_cnt, mold_m.stats().dup_pkt, errs);
+        check_eq_u64("mold_dup_msg_cnt", dut.mold_dup_msg_cnt, mold_m.stats().dup_msg, errs);
+        check_eq_u64("mold_bad_len_cnt", dut.mold_bad_len_cnt, mold_m.stats().bad_len, errs);
+        check_eq_u64("mold_truncated_cnt", dut.mold_truncated_cnt, mold_m.stats().truncated, errs);
+        check_eq_u64("mold_trailing_byte_cnt", dut.mold_trailing_byte_cnt, mold_m.stats().trailing_byte, errs);
+        check_eq_u64("mold_session_err_cnt", dut.mold_session_err_cnt, mold_m.stats().session_err, errs);
+        check_eq_u64("mold_malformed_pkt_cnt", dut.mold_malformed_pkt_cnt, mold_m.stats().malformed_pkt, errs);
+        check_eq_u64("mold_pkt_err_cnt", dut.mold_pkt_err_cnt, mold_m.stats().pkt_err, errs);
+        check_eq_u64("mold_expected_seq", dut.mold_expected_seq, mold_m.stats().expected_seq, errs);
+        check_eq_u64("mold_flag_gap_seen", dut.mold_flag_gap_seen, mold_m.stats().flag_gap_seen, errs);
+        check_eq_u64("mold_flag_eos_seen", dut.mold_flag_eos_seen, mold_m.stats().flag_eos_seen, errs);
+        // Decoder
+        check_eq_u64("dec_decoded_cnt", dut.dec_decoded_cnt, dec_m.stats().decoded, errs);
+        check_eq_u64("dec_book_msg_cnt", dut.dec_book_msg_cnt, dec_m.stats().book_msg, errs);
+        check_eq_u64("dec_nonbook_cnt", dut.dec_nonbook_cnt, dec_m.stats().nonbook, errs);
+        check_eq_u64("dec_unknown_type_cnt", dut.dec_unknown_type_cnt, dec_m.stats().unknown_type, errs);
+        check_eq_u64("dec_bad_len_cnt", dut.dec_bad_len_cnt, dec_m.stats().bad_len, errs);
+        check_eq_u64("dec_bad_field_cnt", dut.dec_bad_field_cnt, dec_m.stats().bad_field, errs);
+        // Filter
+        check_eq_u64("flt_pass_cnt", dut.flt_pass_cnt, flt_m.stats().pass, errs);
+        check_eq_u64("flt_filtered_cnt", dut.flt_filtered_cnt, flt_m.stats().filtered, errs);
+        check_eq_u64("flt_dir_bind_cnt", dut.flt_dir_bind_cnt, flt_m.stats().dir_bind, errs);
+        check_eq_u64("flt_sym_locate_valid", dut.flt_sym_locate_valid, flt_m.stats().locate_valid, errs);
+        check_eq_u64("flt_sym_halted", dut.flt_sym_halted, flt_m.stats().halted, errs);
+        check_eq_u64("flt_last_sys_event", dut.flt_last_sys_event, static_cast<uint8_t>(flt_m.stats().last_sys_event), errs);
+        // Book
+        check_eq_u64("bk_cmd_cnt", dut.bk_cmd_cnt, bk_m.stats().cmd, errs);
+        check_eq_u64("bk_live_orders", dut.bk_live_orders, bk_m.stats().live_orders, errs);
+        check_eq_u64("bk_peak_orders", dut.bk_peak_orders, bk_m.stats().peak_orders, errs);
+        check_eq_u64("bk_collision_cnt", dut.bk_collision_cnt, bk_m.stats().collision, errs);
+        check_eq_u64("bk_table_full_cnt", dut.bk_table_full_cnt, bk_m.stats().table_full, errs);
+        check_eq_u64("bk_dup_ref_cnt", dut.bk_dup_ref_cnt, bk_m.stats().dup_ref, errs);
+        check_eq_u64("bk_order_miss_cnt", dut.bk_order_miss_cnt, bk_m.stats().order_miss, errs);
+        check_eq_u64("bk_over_exec_cnt", dut.bk_over_exec_cnt, bk_m.stats().over_exec, errs);
+        check_eq_u64("bk_zero_qty_cnt", dut.bk_zero_qty_cnt, bk_m.stats().zero_qty, errs);
+        check_eq_u64("bk_sym_mismatch_cnt", dut.bk_sym_mismatch_cnt, bk_m.stats().sym_mismatch, errs);
+        check_eq_u64("bk_level_overflow_cnt", dut.bk_level_overflow_cnt, bk_m.stats().level_overflow, errs);
+        check_eq_u64("bk_level_evict_cnt", dut.bk_level_evict_cnt, bk_m.stats().level_evict, errs);
+        check_eq_u64("bk_level_miss_cnt", dut.bk_level_miss_cnt, bk_m.stats().level_miss, errs);
+        check_eq_u64("bk_qty_overflow_cnt", dut.bk_qty_overflow_cnt, bk_m.stats().qty_overflow, errs);
+        check_eq_u64("bk_degraded", dut.bk_degraded, bk_m.stats().book_degraded, errs);
+        check_eq_u64("bk_last_full_ref", dut.bk_last_full_ref, bk_m.stats().last_full_ref, errs);
+        check_eq_u64("bk_flag_table_full", dut.bk_flag_table_full, bk_m.stats().flag_table_full, errs);
+        check_eq_u64("bk_flag_dup_ref", dut.bk_flag_dup_ref, bk_m.stats().flag_dup_ref, errs);
+        check_eq_u64("bk_flag_order_miss", dut.bk_flag_order_miss, bk_m.stats().flag_order_miss, errs);
+        check_eq_u64("bk_flag_over_exec", dut.bk_flag_over_exec, bk_m.stats().flag_over_exec, errs);
+        check_eq_u64("bk_flag_sym_mismatch", dut.bk_flag_sym_mismatch, bk_m.stats().flag_sym_mismatch, errs);
+        check_eq_u64("bk_flag_level_overflow", dut.bk_flag_level_overflow, bk_m.stats().flag_level_overflow, errs);
+#ifndef TF_MODE_M1
+        if (!backpressure && enable_strat) {
+            check_eq_u64("strat_eval_cnt", dut.strat_eval_cnt, strat_m.stats().eval, errs);
+            check_eq_u64("strat_buy_sig_cnt", dut.strat_buy_sig_cnt, strat_m.stats().buy_sig, errs);
+            check_eq_u64("strat_sell_sig_cnt", dut.strat_sell_sig_cnt, strat_m.stats().sell_sig, errs);
+            check_eq_u64("strat_cooldown_skip_cnt", dut.strat_cooldown_skip_cnt, strat_m.stats().cooldown_skip, errs);
+            check_eq_u64("risk_pass_cnt", dut.risk_pass_cnt, risk_m.stats().pass, errs);
+            check_eq_u64("risk_reject_cnt", dut.risk_reject_cnt, risk_m.stats().reject, errs);
+            check_eq_u64("risk_rej_kill_cnt", dut.risk_rej_kill_cnt, risk_m.stats().rej_kill, errs);
+            check_eq_u64("risk_rej_size_cnt", dut.risk_rej_size_cnt, risk_m.stats().rej_size, errs);
+            check_eq_u64("risk_rej_pos_cnt", dut.risk_rej_pos_cnt, risk_m.stats().rej_pos, errs);
+            check_eq_u64("risk_rej_price_cnt", dut.risk_rej_price_cnt, risk_m.stats().rej_price, errs);
+            check_eq_u64("risk_rej_rate_cnt", dut.risk_rej_rate_cnt, risk_m.stats().rej_rate, errs);
+            for (int i = 0; i < 8; ++i) {
+                int32_t rtl_pos = static_cast<int32_t>(dut.risk_pos[i]);
+                if (rtl_pos != risk_m.position(i)) {
+                    std::cerr << "  FAIL risk_pos[" << i << "]: rtl=" << rtl_pos << " mod=" << risk_m.position(i) << "\n";
+                    ++errs;
+                }
+            }
+            check_eq_u64("ouch_tx_order_cnt", dut.ouch_tx_order_cnt, ouch_m.stats().tx_order, errs);
+            check_eq_u64("ouch_last_user_ref", dut.ouch_last_user_ref, ouch_m.stats().last_user_ref, errs);
+            check_eq_u64("ouch_flag_ref_exhausted", dut.ouch_flag_ref_exhausted, ouch_m.stats().flag_ref_exhausted, errs);
+        }
+#endif
+        if (errs != 0) {
+            std::cerr << "FAIL: " << errs << " counter mismatch(es)\n";
             return 1;
         }
     }
 
-    std::printf("PASS: frames=%zu beats=%u init_cyc=%d bk_updates=%llu live=%u peak=%u col=%u full=%u miss=%u "
-                "lvl_ovf=%u lvl_ev=%u max_fifo=%u\n",
+    std::printf("PASS: frames=%zu beats=%u init_cyc=%d bk_updates=%llu reqs=%llu live=%u peak=%u col=%u full=%u "
+                "miss=%u lvl_ovf=%u lvl_ev=%u max_fifo=%u\n",
                 frames.size(), rx_beats_sent, init_cycles,
-                static_cast<unsigned long long>(bk_seen),
+                static_cast<unsigned long long>(bk_seen), static_cast<unsigned long long>(req_seen),
                 dut.bk_live_orders, dut.bk_peak_orders, dut.bk_collision_cnt,
                 dut.bk_table_full_cnt, dut.bk_order_miss_cnt,
                 dut.bk_level_overflow_cnt, dut.bk_level_evict_cnt, max_fifo_cnt);
     std::printf("  bk_lat (exact last-byte RX -> bk_valid cycles): %s\n", stats_str(bk_lats).c_str());
 #ifndef TF_MODE_M1
-    std::printf("  orders=%llu risk_pass=%u risk_rej=%u (kill=%u size=%u pos=%u px=%u rate=%u)\n",
-                static_cast<unsigned long long>(ouch_seen),
+    std::printf("  orders=%llu rej=%llu risk_pass=%u risk_rej=%u (kill=%u size=%u pos=%u px=%u rate=%u)\n",
+                static_cast<unsigned long long>(ouch_seen), static_cast<unsigned long long>(rej_seen),
                 dut.risk_pass_cnt, dut.risk_reject_cnt,
                 dut.risk_rej_kill_cnt, dut.risk_rej_size_cnt,
                 dut.risk_rej_pos_cnt, dut.risk_rej_price_cnt, dut.risk_rej_rate_cnt);
@@ -781,8 +969,6 @@ int main(int argc, char** argv) {
     std::printf("  dut_internal_lat (caveat rx_ts): first=[%u..%u] last=[%u..%u]\n",
                 dut.lat_min_first, dut.lat_max_first, dut.lat_min_last, dut.lat_max_last);
 #endif
-    (void)check_orders;
-    (void)req_seen;
 
     if (!replay_path.empty()) {
         std::ostringstream sum;
