@@ -147,3 +147,7 @@ Open [dashboard/index.html](dashboard/index.html) in a browser and load `build/r
 - [docs/specs.md](docs/specs.md) — Verified Nasdaq ITCH 5.0, MoldUDP64 V1.00, and OUCH 5.0 layouts and official links
 - [docs/architecture.md](docs/architecture.md) — Frozen v1.0/v1.1 architecture, interfaces, memory budget, and cycle latency budget
 - [model/README.md](model/README.md) — C++20 reference model contract, `--cycle-mode`, `--beat-cycles`, `--hw-exact`, `--sat-counters`, beat-accurate `parse_beats` (`"beat_err"` / `"err_beat"` / `"rx_cycle"` / `"req_ready"`), and full-day replay table
+
+## License
+
+MIT — see [LICENSE](LICENSE).
