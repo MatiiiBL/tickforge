@@ -77,7 +77,7 @@ Reproduce any row with `synth/run_synth.sh <module> --ooc --seed 1 --freq 75`:
 | `tf_strategy` | 105.20 MHz | 1,562 | 1,245 | 0 | 4 | `764` logic LUT4, `353` CCU2C |
 | `tf_symbol_filter` | 99.2 MHz | 2,132 | 772 | 0 | 0 | Early OOC run (1 seed) |
 | `tf_moldudp64_parser` | 90.2 MHz | 2,003 | 1,610 | 0 | 0 | Early OOC run (`45` DPR16X4) |
-| `tf_order_book` | 76.95 MHz | 19,151 | 18,328 | 112 | 0 | Regenerated from HEAD (`61f84ec`, 1 seed) |
+| `tf_order_book` | 76.95 MHz | 19,151 | 18,328 | 112 | 0 | Regenerated at `b8b7f49` (1 seed; reproduced at `cef520b`) |
 | `tf_risk_check` | 63.86 MHz | 2,986 | 1,636 | 0 | 0 | `2,236` logic LUT4, `327` CCU2C |
 
 *(Note: `TRELLIS_COMB` counts logic LUT4 + carry/mux primitives.)*
@@ -93,7 +93,7 @@ Note on pacing: `--line-rate` in `tb_tickforge.cpp` drives a fixed 8 cycles per 
 | `last_in -> first_out` (min/p50/p99/max) | 23 / 32 / 35 / 35 cyc (**433 / 602 / 659 / 659 ns**) | 23 / 27 / 30 / 31 cyc (**433 / 508 / 564 / 583 ns**) |
 | `last_in -> last_out` (min/p50/p99/max) | 28 / 37 / 40 / 40 cyc (**527 / 696 / 753 / 753 ns**) | 28 / 32 / 35 / 36 cyc (**527 / 602 / 659 / 677 ns**) |
 
-- **`< 1 us` goal**: **MET (simulated, uncongested)** — maximum observed in this replay is `753 ns` (`677 ns` at true `1 Gbit/s` pacing) at `53.15 MHz`. Under heavy queueing (`hostile.frames.jsonl` driven at 1 beat/cycle), the two emitted orders took `117–122` cycles (`~2.2–2.3 us`).
+- **`< 1 us` goal**: **MET (simulated, uncongested)** — maximum observed in this replay is `753 ns` (`677 ns` at true `1 Gbit/s` pacing) at `53.15 MHz`. Under heavy queueing (`hostile.frames.jsonl` driven at 1 beat/cycle), the two emitted orders took `113–117` cycles to first beat (`118–122` to last beat, `~2.2–2.3 us`).
 - **`1 Gbit/s` zero-loss line-rate goal**: **NOT MET at `53.15 MHz` for sustained worst-case `'D'` messages.** A 21 B `'D'` message (`19 B` payload + `2 B` Mold length) arrives every `168 ns` at 1 Gbit/s. The order book's worst-case `'D'` initiation interval is `10` cycles (`10 × 18.815 ns = 188.2 ns > 168 ns`), so sustained zero-loss worst-case `'D'` requires **`>= 59.52 MHz`** (`6.4 MHz` faster than achieved). Realistic mixes (`m2`, `12302019` slice) pass with `max_fifo=1` at true `1 Gbit/s`; on synthetic rank-63 deletes at `1 Gbit/s`, a 2,500-delete burst fits (`442 / 512` FIFO peak) while 3,000+ overflows.
 
 ### Verification Summary
